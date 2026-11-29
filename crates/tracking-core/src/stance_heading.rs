@@ -217,6 +217,11 @@ pub struct StanceHeadingConfig {
     pub enable_ankle_prior: bool,
     #[serde(default)]
     pub ankle_prior: AnklePriorConfig,
+    /// Torso-independent double-support inter-ankle closure measurement
+    /// `Δ(ankle_R - ankle_L) = 0`, cancelling headset, neck, chest and spine
+    /// lever errors completely while both feet are planted.
+    #[serde(default = "enabled")]
+    pub enable_inter_ankle_closure: bool,
 }
 
 fn enabled() -> bool {
@@ -267,6 +272,7 @@ impl Default for StanceHeadingConfig {
             starvation_inflation_degrees: 3.0,
             enable_ankle_prior: true,
             ankle_prior: AnklePriorConfig::default(),
+            enable_inter_ankle_closure: true,
             knee_prior: KneePriorConfig::default(),
             pelvis_prior: UprightPriorConfig::default(),
             chest_prior: UprightPriorConfig {
@@ -391,6 +397,17 @@ struct Keyframe {
     corrections: [f64; 6],
 }
 
+/// Double-support keyframe for the torso-independent inter-ankle vector
+/// `ankle_R - ankle_L = Σ_i (lever_R[i] - lever_L[i])`, where the chest and
+/// spine terms cancel identically.
+#[derive(Clone, Copy, Debug)]
+struct InterAnkleKeyframe {
+    at_secs: f64,
+    calf_rotations: [Quat; 2],
+    levers: [Vec3; 6],
+    corrections: [f64; 6],
+}
+
 #[derive(Clone, Copy, Debug)]
 struct FlexHistory {
     times: [f64; FLEX_CAPACITY],
@@ -482,6 +499,7 @@ pub struct StanceHeadingFilter {
     corrections: [f64; N],
     covariance: Matrix6,
     keyframes: [Option<Keyframe>; 2],
+    inter_keyframe: Option<InterAnkleKeyframe>,
     last_at_secs: Option<f64>,
     last_head_position: Option<Vec3>,
     previous_raw: [Option<Quat>; N],
@@ -505,6 +523,7 @@ impl StanceHeadingFilter {
             corrections: [0.0; N],
             covariance: [[0.0; N]; N],
             keyframes: [None; 2],
+            inter_keyframe: None,
             last_at_secs: None,
             last_head_position: None,
             previous_raw: [None; N],
@@ -530,6 +549,7 @@ impl StanceHeadingFilter {
         self.corrections = [0.0; N];
         self.covariance = self.initial_covariance();
         self.keyframes = [None; 2];
+        self.inter_keyframe = None;
         self.last_at_secs = None;
         self.last_head_position = None;
         self.previous_raw = [None; N];
@@ -548,9 +568,11 @@ impl StanceHeadingFilter {
     /// or any interruption that makes the previous frame incomparable with the next one.
     pub fn invalidate_history(&mut self) {
         self.keyframes = [None; 2];
+        self.inter_keyframe = None;
         self.last_at_secs = None;
         self.last_head_position = None;
         self.previous_raw = [None; N];
+        self.angular_speed = [0.0; N];
         self.flex = [FlexHistory::EMPTY; 2];
         self.head_speed = 0.0;
         self.starved_since = [None; 2];
@@ -588,11 +610,29 @@ impl StanceHeadingFilter {
         }
     }
 
-    /// Clamp each accumulated correction to its bound.
-    fn apply_bounds(&mut self) {
+    /// Clamp each accumulated correction to its bound. Returns which states were
+    /// clamped by the bound.
+    fn apply_bounds(&mut self) -> [bool; N] {
+        let mut clamped = [false; N];
         for i in 0..N {
             let bound = self.correction_bound(i);
-            self.corrections[i] = self.corrections[i].clamp(-bound, bound);
+            let value = self.corrections[i];
+            let bounded = value.clamp(-bound, bound);
+            clamped[i] = bounded != value;
+            self.corrections[i] = bounded;
+        }
+        clamped
+    }
+
+    /// When a state was clamped at its bound during an update, preserve its
+    /// pre-update diagonal variance so a saturated tracker does not lose
+    /// uncertainty and become overconfident. Adding a non-negative amount to a
+    /// diagonal entry preserves symmetry and positive semi-definiteness.
+    fn preserve_clamped_covariance(&mut self, prev_diag: &[f64; N], clamped: &[bool; N]) {
+        for i in 0..N {
+            if clamped[i] && self.covariance[i][i] < prev_diag[i] {
+                self.covariance[i][i] = prev_diag[i];
+            }
         }
     }
 
@@ -692,6 +732,9 @@ impl StanceHeadingFilter {
         if !time_ok {
             self.drop_keyframes();
             self.previous_raw = [None; N];
+            self.angular_speed = [0.0; N];
+            self.head_speed = 0.0;
+            self.starved_since = [None; 2];
             self.last_head_position = input
                 .head_position
                 .is_finite()
@@ -709,6 +752,8 @@ impl StanceHeadingFilter {
         if !head_ok {
             self.drop_keyframes();
             self.last_head_position = None;
+            self.head_speed = 0.0;
+            self.starved_since = [None; 2];
             out.release_requests = [true; 2];
             out.status = StanceHeadingStatus::InvalidInput;
             return self.finish(out);
@@ -751,6 +796,10 @@ impl StanceHeadingFilter {
         let mut accepted = false;
         let mut rejected = false;
         let mut observing = false;
+        let mut chain_ok_foot = [false; 2];
+        let mut foot_released = [false; 2];
+        let mut single_updates_this_frame = 0_u8;
+        let mut torso_skipped_this_frame = false;
         for foot in 0..2 {
             let chain_ok = FOOT_CHAIN[foot].iter().all(|&i| segment_ok[i])
                 && input.chain.foot_finite(foot)
@@ -758,6 +807,7 @@ impl StanceHeadingFilter {
                 && input.chain.levers[foot]
                     .iter()
                     .all(|lever| lever.is_finite());
+            chain_ok_foot[foot] = chain_ok;
             if !self.config.enable_displacement || !input.planted[foot] || !chain_ok {
                 self.keyframes[foot] = None;
                 continue;
@@ -807,6 +857,7 @@ impl StanceHeadingFilter {
             let ratio = self.config.max_torso_excitation_ratio;
             let measure = if measure && ratio > 0.0 && torso_motion > ratio * excitation {
                 out.feet[foot].torso_skipped = out.feet[foot].torso_skipped.saturating_add(1);
+                torso_skipped_this_frame = true;
                 false
             } else {
                 measure
@@ -824,6 +875,7 @@ impl StanceHeadingFilter {
                 match self.displacement_update(input, &increment, &c_input) {
                     Some((UpdateOutcome::Accepted { nis }, innovation)) => {
                         accepted = true;
+                        single_updates_this_frame += 1;
                         let diagnostics = &mut out.feet[foot];
                         diagnostics.accepted = diagnostics.accepted.saturating_add(1);
                         diagnostics.rejection_streak = 0;
@@ -855,10 +907,26 @@ impl StanceHeadingFilter {
             }
             if release {
                 out.release_requests[foot] = true;
+                foot_released[foot] = true;
                 self.keyframes[foot] = None;
             } else {
                 self.keyframes[foot] = Some(current);
             }
+        }
+
+        // Double-support torso-independent inter-ankle closure: cancels headset,
+        // neck, chest and spine completely.
+        if self.step_inter_ankle(
+            at,
+            input,
+            &rotations,
+            &chain_ok_foot,
+            &foot_released,
+            single_updates_this_frame,
+            torso_skipped_this_frame,
+            &c_input,
+        ) {
+            accepted = true;
         }
 
         if self.apply_priors(
@@ -973,6 +1041,7 @@ impl StanceHeadingFilter {
 
     fn drop_keyframes(&mut self) {
         self.keyframes = [None; 2];
+        self.inter_keyframe = None;
     }
 
     fn finish(&mut self, out: StanceHeadingOutput) -> StanceHeadingOutput {
@@ -1002,6 +1071,7 @@ impl StanceHeadingFilter {
         for i in 0..N {
             if !segment_ok[i] {
                 self.previous_raw[i] = None;
+                self.angular_speed[i] = 0.0;
                 continue;
             }
             // Remove the filter's own correction so correction steps do not count as motion.
@@ -1160,6 +1230,181 @@ impl StanceHeadingFilter {
         Some((self.update(nu, &h, r, gate), innovation))
     }
 
+    /// Torso-independent double-support inter-ankle closure:
+    /// `ankle_R - ankle_L = (hip_R - hip_L) + leg_R - leg_L`.
+    /// Cancels headset, neck, chest and spine levers identically, so pure
+    /// torso flexion (bows) produces zero excitation and zero false yaw.
+    #[allow(clippy::too_many_arguments)]
+    fn step_inter_ankle(
+        &mut self,
+        at: f64,
+        input: &StanceHeadingInput,
+        rotations: &[Quat; N],
+        chain_ok_foot: &[bool; 2],
+        foot_released: &[bool; 2],
+        single_updates_this_frame: u8,
+        torso_skipped_this_frame: bool,
+        c_input: &[f64; N],
+    ) -> bool {
+        let double_ok = self.config.enable_displacement
+            && self.config.enable_inter_ankle_closure
+            && input.planted[0]
+            && input.planted[1]
+            && chain_ok_foot[0]
+            && chain_ok_foot[1]
+            && !foot_released[0]
+            && !foot_released[1];
+        if !double_ok {
+            self.inter_keyframe = None;
+            return false;
+        }
+        // `lever_R[i] - lever_L[i]`: CHEST cancels to 0, HIP reduces to lateral
+        // hip width `R_hip * X * hip_width` (zero spine flexion).
+        let inter_levers: [Vec3; N] =
+            std::array::from_fn(|i| input.chain.levers[1][i] - input.chain.levers[0][i]);
+        let current = InterAnkleKeyframe {
+            at_secs: at,
+            calf_rotations: [rotations[CALF[0]], rotations[CALF[1]]],
+            levers: inter_levers,
+            corrections: *c_input,
+        };
+        let Some(key) = self.inter_keyframe else {
+            self.inter_keyframe = Some(current);
+            return false;
+        };
+        let tau = (at - key.at_secs) as f32;
+        let mut delta = [Vec3::ZERO; N];
+        for i in [HIP, THIGH[0], THIGH[1], CALF[0], CALF[1]] {
+            let turn = (c_input[i] - key.corrections[i]) as f32;
+            delta[i] = inter_levers[i] - Quat::from_rotation_y(turn) * key.levers[i];
+        }
+        // Require excitation on BOTH legs (double-support pelvis/body motion
+        // over two planted feet) so a single sliding foot or stationary-leg bow
+        // does not trigger a spurious inter-ankle closure update.
+        let left_exc = [THIGH[0], CALF[0]]
+            .iter()
+            .map(|&i| delta[i].x.hypot(delta[i].z))
+            .fold(0.0_f32, f32::max);
+        let right_exc = [THIGH[1], CALF[1]]
+            .iter()
+            .map(|&i| delta[i].x.hypot(delta[i].z))
+            .fold(0.0_f32, f32::max);
+        let excitation = left_exc.max(right_exc);
+        let both_moving = left_exc >= self.config.min_excitation_m
+            && right_exc >= self.config.min_excitation_m;
+        let ready = if !both_moving {
+            false
+        } else if excitation >= self.config.measure_excitation_m
+            && tau >= self.config.min_keyframe_secs
+        {
+            true
+        } else if tau >= self.config.max_keyframe_secs {
+            excitation >= self.config.min_excitation_m
+        } else {
+            return false;
+        };
+        if !ready {
+            if tau >= self.config.max_keyframe_secs {
+                self.inter_keyframe = Some(current);
+            }
+            return false;
+        }
+        // When single-foot updates already succeeded this frame and torso
+        // motion did not block them, skip inter-ankle closure to avoid
+        // double-counting the same leg lever changes (and preserve the <= 2°
+        // per-frame step bound).
+        if single_updates_this_frame > 0 && !torso_skipped_this_frame {
+            self.inter_keyframe = Some(current);
+            return false;
+        }
+        // If hip lateral-axis motion (e.g. soft-tissue waist tracker roll in a
+        // deep bow) exceeds the leg excitation while torso yaw estimation is
+        // off, skip so soft-tissue waist noise cannot bias the legs.
+        let hip_motion = delta[HIP].x.hypot(delta[HIP].z);
+        let ratio = self.config.max_torso_excitation_ratio;
+        if !self.config.estimate_torso_yaw && ratio > 0.0 && hip_motion > 0.5 * ratio * excitation {
+            self.inter_keyframe = Some(current);
+            return false;
+        }
+        let mut displacement = Vec3::ZERO;
+        for &d in &delta {
+            displacement += d;
+        }
+        if !displacement.is_finite() || displacement.length() > MAX_PLAUSIBLE_INCREMENT_M {
+            self.inter_keyframe = None;
+            return false;
+        }
+        // Reject increments where either foot pivoted substantially on its ball.
+        let calf_turns = [0, 1].map(|foot| {
+            let calf = CALF[foot];
+            let key_calf = Quat::from_rotation_y((c_input[calf] - key.corrections[calf]) as f32)
+                * key.calf_rotations[foot];
+            f64::from(vertical_rotation(rotations[calf], key_calf))
+        });
+        if calf_turns.iter().any(|t| t.abs() > 10.0_f64.to_radians()) {
+            self.inter_keyframe = Some(current);
+            return false;
+        }
+        let z = [-f64::from(displacement.x), -f64::from(displacement.z)];
+        let mut h = [[0.0; N]; 2];
+        let mut leg_energy = 0.0;
+        let mut hip_energy = 0.0;
+        let mut anisotropic = [[0.0; 2]; 2];
+        for i in [HIP, THIGH[0], THIGH[1], CALF[0], CALF[1]] {
+            let (x, zc) = (f64::from(delta[i].x), f64::from(delta[i].z));
+            // HIP column uses only lateral hip width (zero spine), making hip
+            // yaw observable in double-support leg/pelvis motion without spine
+            // flexion contamination.
+            h[0][i] = zc;
+            h[1][i] = -x;
+            if i == HIP {
+                hip_energy += x * x + zc * zc;
+            } else {
+                leg_energy += x * x + zc * zc;
+            }
+            anisotropic[0][0] += x * x;
+            anisotropic[0][1] += x * zc;
+            anisotropic[1][1] += zc * zc;
+        }
+        let mut nu = z;
+        for k in 0..2 {
+            for i in [HIP, THIGH[0], THIGH[1], CALF[0], CALF[1]] {
+                nu[k] -= h[k][i] * (self.corrections[i] - c_input[i]);
+            }
+        }
+        let config = &self.config;
+        let hmd = f64::from(config.hmd_sigma_m);
+        let creep = f64::from(config.creep_sigma_mps) * f64::from(tau);
+        let pivot_sigma = f64::from(config.pivot_sigma_m_per_rad);
+        let pivot0 = pivot_sigma * calf_turns[0];
+        let pivot1 = pivot_sigma * calf_turns[1];
+        let rho = f64::from(config.motion_noise_ratio);
+        let rho_torso = f64::from(config.torso_motion_noise_ratio);
+        // No HMD or neck noise (both cancel identically), but two planted feet
+        // still carry independent creep, ankle compliance (~2 * hmd_sigma) and
+        // leg/hip-width lever uncertainty.
+        let isotropic = 4.0 * hmd * hmd
+            + 4.0 * creep * creep
+            + pivot0 * pivot0
+            + pivot1 * pivot1
+            + rho * rho * leg_energy
+            + rho_torso * rho_torso * hip_energy;
+        let epsilon = f64::from(config.length_uncertainty).powi(2);
+        let r = [
+            [
+                isotropic + epsilon * anisotropic[0][0],
+                epsilon * anisotropic[0][1],
+            ],
+            [
+                epsilon * anisotropic[0][1],
+                isotropic + epsilon * anisotropic[1][1],
+            ],
+        ];
+        let gate = f64::from(config.gate_chi2);
+        self.inter_keyframe = Some(current);
+        matches!(self.update(nu, &h, r, gate), UpdateOutcome::Accepted { .. })
+    }
+
     fn apply_priors(
         &mut self,
         at: f64,
@@ -1201,18 +1446,22 @@ impl StanceHeadingFilter {
             if !gated {
                 continue;
             }
-            let residual =
-                f64::from(wrap(psi_calf - psi_thigh)) + applied(calf, self) - applied(thigh, self);
-            let mut h = [0.0; N];
-            h[calf] = 1.0;
-            h[thigh] = -1.0;
+            let residual = wrap64(
+                f64::from(wrap(psi_calf - psi_thigh)) + applied(calf, self) - applied(thigh, self),
+            );
             let spec = PriorSpec {
                 slot: foot,
-                deadband_degrees: knee.deadband_degrees,
+                deadband_degrees: flexion_scaled_deadband(knee.deadband_degrees, flexion),
                 sigma_degrees: knee.sigma_degrees,
                 rate_hz: knee.rate_hz,
             };
-            if self.prior_update(at, residual, h, spec, &mut out.priors.knee[foot]) {
+            if self.prior_update(
+                at,
+                residual,
+                &[(calf, 1.0), (thigh, -1.0)],
+                spec,
+                &mut out.priors.knee[foot],
+            ) {
                 accepted = true;
             }
         }
@@ -1227,16 +1476,20 @@ impl StanceHeadingFilter {
                 continue;
             };
             // The foot is outside the state: only the calf's column is nonzero.
-            let residual = f64::from(wrap(psi_calf - psi_foot)) + applied(calf, self);
-            let mut h = [0.0; N];
-            h[calf] = 1.0;
+            let residual = wrap64(f64::from(wrap(psi_calf - psi_foot)) + applied(calf, self));
             let spec = PriorSpec {
                 slot: 4 + foot,
                 deadband_degrees: ankle.deadband_degrees,
                 sigma_degrees: ankle.sigma_degrees,
                 rate_hz: ankle.rate_hz,
             };
-            if self.prior_update(at, residual, h, spec, &mut out.priors.ankle[foot]) {
+            if self.prior_update(
+                at,
+                residual,
+                &[(calf, 1.0)],
+                spec,
+                &mut out.priors.ankle[foot],
+            ) {
                 accepted = true;
             }
         }
@@ -1252,14 +1505,18 @@ impl StanceHeadingFilter {
                 (headings[HIP], headings[THIGH[0]], headings[THIGH[1]])
         {
             let mean = psi_left + 0.5 * wrap(psi_right - psi_left);
-            let residual = f64::from(wrap(psi_hip - mean)) + applied(HIP, self)
-                - 0.5 * (applied(THIGH[0], self) + applied(THIGH[1], self));
-            let mut h = [0.0; N];
-            h[HIP] = 1.0;
-            h[THIGH[0]] = -0.5;
-            h[THIGH[1]] = -0.5;
+            let residual = wrap64(
+                f64::from(wrap(psi_hip - mean)) + applied(HIP, self)
+                    - 0.5 * (applied(THIGH[0], self) + applied(THIGH[1], self)),
+            );
             let spec = PriorSpec::upright(2, &pelvis);
-            if self.prior_update(at, residual, h, spec, &mut out.priors.pelvis) {
+            if self.prior_update(
+                at,
+                residual,
+                &[(HIP, 1.0), (THIGH[0], -0.5), (THIGH[1], -0.5)],
+                spec,
+                &mut out.priors.pelvis,
+            ) {
                 accepted = true;
             }
         }
@@ -1271,26 +1528,33 @@ impl StanceHeadingFilter {
                 .all(|&i| segment_ok[i] && upright(i, chest.max_tilt_degrees))
             && let (Some(psi_chest), Some(psi_hip)) = (headings[CHEST], headings[HIP])
         {
-            let residual =
-                f64::from(wrap(psi_chest - psi_hip)) + applied(CHEST, self) - applied(HIP, self);
-            let mut h = [0.0; N];
-            h[CHEST] = 1.0;
-            h[HIP] = -1.0;
+            let residual = wrap64(
+                f64::from(wrap(psi_chest - psi_hip)) + applied(CHEST, self) - applied(HIP, self),
+            );
             let spec = PriorSpec::upright(3, &chest);
-            if self.prior_update(at, residual, h, spec, &mut out.priors.chest) {
+            if self.prior_update(
+                at,
+                residual,
+                &[(CHEST, 1.0), (HIP, -1.0)],
+                spec,
+                &mut out.priors.chest,
+            ) {
                 accepted = true;
             }
         }
         accepted
     }
 
-    /// Deadbanded pseudo-measurement `−r_eff = H·δ + n`. `residual` is radians and already
-    /// reflects corrections applied earlier in this step.
+    /// Deadbanded sparse rank-1 pseudo-measurement `−r_eff = hᵀ·δ + n`.
+    /// `residual` is radians (already wrapped and reflecting corrections applied
+    /// earlier in this step). Uses the exact scalar Joseph form
+    /// `P⁺ = P − (Ph)kᵀ − k(Ph)ᵀ + s·kkᵀ` in `O(N²)` instead of dense 6×6×6
+    /// matrix products.
     fn prior_update(
         &mut self,
         at: f64,
         residual: f64,
-        h_row: [f64; N],
+        h_entries: &[(usize, f64)],
         spec: PriorSpec,
         diagnostics: &mut PriorDiagnostic,
     ) -> bool {
@@ -1319,16 +1583,92 @@ impl StanceHeadingFilter {
         self.prior_last_at[slot] = Some(at);
         let sigma = f64::from(sigma_degrees).to_radians();
         let z = -residual.signum() * excess;
-        let h = [h_row, [0.0; N]];
-        let r = [[sigma * sigma, 0.0], [0.0, 1.0]];
+        let r = sigma * sigma;
         let gate = f64::from(self.config.prior_gate_chi2);
-        match self.update([z, 0.0], &h, r, gate) {
+        match self.update_scalar(z, h_entries, r, gate) {
             UpdateOutcome::Accepted { .. } => {
                 diagnostics.updates = diagnostics.updates.saturating_add(1);
                 true
             }
             UpdateOutcome::Rejected { .. } | UpdateOutcome::Degenerate => false,
         }
+    }
+
+    /// Gated, step-clamped exact scalar Joseph-form update for a sparse row `h`.
+    /// Because `(I − khᵀ)P(I − hkᵀ) + r·kkᵀ = P − (Ph)kᵀ − k(Ph)ᵀ + (hᵀPh + r)·kkᵀ`,
+    /// this is algebraically identical to the dense Joseph form even when `k` is
+    /// scaled by the step clamp, and preserves symmetry and PSD by construction.
+    fn update_scalar(
+        &mut self,
+        nu: f64,
+        h_entries: &[(usize, f64)],
+        r: f64,
+        gate: f64,
+    ) -> UpdateOutcome {
+        let p = &self.covariance;
+        let mut ph = [0.0; N];
+        for i in 0..N {
+            let mut sum = 0.0;
+            for &(j, hj) in h_entries {
+                sum += p[i][j] * hj;
+            }
+            ph[i] = sum;
+        }
+        let mut hph = 0.0;
+        for &(j, hj) in h_entries {
+            hph += hj * ph[j];
+        }
+        let s = hph + r;
+        if !s.is_finite() || s <= 1.0e-24 || !nu.is_finite() {
+            return UpdateOutcome::Degenerate;
+        }
+        let nis = nu * nu / s;
+        if !nis.is_finite() {
+            return UpdateOutcome::Degenerate;
+        }
+        if gate.is_nan() || nis > gate {
+            return UpdateOutcome::Rejected { nis };
+        }
+        let inv_s = 1.0 / s;
+        let mut gain = [0.0; N];
+        let mut step = [0.0; N];
+        let mut largest = 0.0_f64;
+        for i in 0..N {
+            gain[i] = ph[i] * inv_s;
+            step[i] = gain[i] * nu;
+            largest = largest.max(step[i].abs());
+        }
+        let limit = f64::from(self.config.max_step_degrees).to_radians();
+        if largest > limit && limit > 0.0 {
+            let scale = limit / largest;
+            for i in 0..N {
+                step[i] *= scale;
+                gain[i] *= scale;
+            }
+        }
+        if step.iter().any(|v| !v.is_finite()) {
+            return UpdateOutcome::Degenerate;
+        }
+        let prev_diag: [f64; N] = std::array::from_fn(|i| p[i][i]);
+        let mut next = [[0.0; N]; N];
+        for i in 0..N {
+            for j in i..N {
+                let value = p[i][j] - ph[i] * gain[j] - gain[i] * ph[j] + s * gain[i] * gain[j];
+                if !value.is_finite() {
+                    return UpdateOutcome::Degenerate;
+                }
+                next[i][j] = value;
+                next[j][i] = value;
+            }
+        }
+        self.covariance = next;
+        for i in 0..N {
+            self.corrections[i] = wrap64(self.corrections[i] + step[i]);
+        }
+        let clamped = self.apply_bounds();
+        self.preserve_clamped_covariance(&prev_diag, &clamped);
+        self.sanitize_covariance();
+        UpdateOutcome::Accepted { nis }
     }
 
     /// Gated, step-clamped Joseph-form update with innovation `nu` (already relative to the
@@ -1426,13 +1766,46 @@ impl StanceHeadingFilter {
         if next.iter().flatten().any(|v| !v.is_finite()) {
             return UpdateOutcome::Degenerate;
         }
+        let prev_diag: [f64; N] = std::array::from_fn(|i| self.covariance[i][i]);
         self.covariance = next;
-        self.sanitize_covariance();
         for i in 0..N {
             self.corrections[i] = wrap64(self.corrections[i] + step[i]);
         }
-        self.apply_bounds();
+        let clamped = self.apply_bounds();
+        self.preserve_clamped_covariance(&prev_diag, &clamped);
+        self.sanitize_covariance();
         UpdateOutcome::Accepted { nis }
+    }
+}
+
+/// Modulates the knee hinge deadband smoothly with measured knee flexion:
+/// tighter near full extension (< 15°, `0.6 × base` floored at `min(2.5°, base)`)
+/// where true tibial axial rotation is anatomically small, transitioning linearly
+/// to `1.0 × base` at 35°, staying at `1.0 × base` through moderate flexion, and
+/// widening smoothly from 65° to `1.3 × base` at ≥ 90° where real tibial rotation
+/// increases.
+pub(crate) fn flexion_scaled_deadband(base_deadband_degrees: f32, flexion_degrees: f32) -> f32 {
+    if !base_deadband_degrees.is_finite() || base_deadband_degrees <= 0.0 {
+        return base_deadband_degrees;
+    }
+    let scale = if !flexion_degrees.is_finite() {
+        1.0
+    } else if flexion_degrees <= 15.0 {
+        0.6
+    } else if flexion_degrees < 35.0 {
+        0.6 + 0.4 * ((flexion_degrees - 15.0) / 20.0)
+    } else if flexion_degrees <= 65.0 {
+        1.0
+    } else if flexion_degrees < 90.0 {
+        1.0 + 0.3 * ((flexion_degrees - 65.0) / 25.0)
+    } else {
+        1.3
+    };
+    let scaled = base_deadband_degrees * scale;
+    if scale < 1.0 {
+        scaled.max(2.5_f32.min(base_deadband_degrees))
+    } else {
+        scaled
     }
 }
 
@@ -1612,5 +1985,17 @@ mod tests {
             assert!(((wrapped - value) / (2.0 * PI)).fract().abs() < 1e-6 || value.abs() > 1e6);
         }
         assert_eq!(wrap64(f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn flexion_scaled_deadband_tightens_near_extension_and_widens_deep() {
+        assert!((flexion_scaled_deadband(5.0, 10.0) - 3.0).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(3.0, 10.0) - 2.5).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(2.0, 10.0) - 2.0).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(5.0, 25.0) - 4.0).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(5.0, 35.0) - 5.0).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(5.0, 65.0) - 5.0).abs() < 1.0e-5);
+        assert!((flexion_scaled_deadband(5.0, 90.0) - 6.5).abs() < 1.0e-5);
+        assert_eq!(flexion_scaled_deadband(0.0, 10.0), 0.0);
     }
 }

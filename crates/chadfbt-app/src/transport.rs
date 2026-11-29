@@ -7,7 +7,7 @@
 use crate::model::TrackerView;
 use glam::Quat;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     net::{SocketAddr, UdpSocket},
@@ -44,6 +44,8 @@ pub const IDLE_DATAGRAMS_PER_SEC: f64 = 2.0;
 /// Datagram types outside the documented tracker set are counted in one bucket.
 pub const OTHER_DATAGRAM_TYPE: u32 = u32::MAX;
 const MAX_SESSION_HISTORY: usize = 256;
+/// Dead devices/sensors unseen for this long are evicted if the table reaches its cap.
+const STALE_EVICT_SECS: f64 = 3600.0;
 
 #[derive(Clone, Debug)]
 pub struct Measurement {
@@ -52,6 +54,20 @@ pub struct Measurement {
     pub acceleration: Option<[f32; 3]>,
     pub at: f64,
     pub provenance: tracking_core::SensorProvenance,
+    /// True when `acceleration` was already forwarded to tap detection via
+    /// [`TrackerHub::standalone_accelerations`] at its original arrival time.
+    pub tap_acceleration_fed: bool,
+}
+
+/// Standalone `Packet::Acceleration` sample forwarded to tap detection even
+/// when firmware suppresses unchanged rotation packets. Never fabricated into
+/// a rotation sample for `TrackingCore`.
+#[derive(Clone, Debug)]
+pub struct AccelerationEvent {
+    pub id: String,
+    pub acceleration: [f32; 3],
+    pub orientation: [f32; 4],
+    pub at: f64,
 }
 
 /// One datagram as received by the receive thread.
@@ -90,8 +106,12 @@ struct PriorSession {
 #[derive(Default)]
 struct Device {
     name: String,
+    short_name: String,
     firmware: String,
     battery: Option<f32>,
+    rssi_dbm: Option<i8>,
+    sensor_temperature: BTreeMap<u8, f32>,
+    sensor_keys: BTreeMap<u8, String>,
     sequence: SequenceTracker,
     last_sequence: Option<u64>,
     last_seen: f64,
@@ -114,11 +134,15 @@ struct Sensor {
     rate_start: Option<f64>,
     rate_count: u64,
     last_accel: Option<f64>,
+    /// Unconsumed standalone acceleration `(xyz, arrival_at, already_sent_to_taps)`.
+    pending_accel: Option<([f32; 3], f64, bool)>,
     device_source: Option<SocketAddr>,
     sensor_id: u8,
     hold_valid: bool,
     continuity_since: Option<f64>,
     measurement_valid: bool,
+    /// Emitted a measured rotation during the current `poll()` call.
+    measured_this_poll: bool,
     /// A backlog drain is in progress; validity is decided when it completes.
     drain_pending: bool,
     drain_rotation: Option<[f32; 4]>,
@@ -316,6 +340,30 @@ struct Session<'a> {
     reconnected: &'a mut Vec<String>,
 }
 
+fn short_device_name(name: &str) -> String {
+    let mut chars: Vec<char> = name.chars().rev().take(8).collect();
+    chars.reverse();
+    chars.into_iter().collect()
+}
+
+fn normalize_battery_level(level: Option<f32>) -> Option<f32> {
+    let level = level?;
+    if !level.is_finite() || level < 0.0 {
+        return None;
+    }
+    if level <= 1.0 {
+        Some(level)
+    } else if level <= 100.0 {
+        Some(level / 100.0)
+    } else {
+        None
+    }
+}
+
+fn plausible_temperature_c(celsius: f32) -> bool {
+    celsius.is_finite() && (-40.0..=150.0).contains(&celsius)
+}
+
 /// Returns false when the endpoint table is full.
 fn establish_session(
     session: Session<'_>,
@@ -323,6 +371,7 @@ fn establish_session(
     identity: String,
     firmware: String,
     mac_known: bool,
+    at: f64,
 ) -> bool {
     let Session {
         devices,
@@ -337,7 +386,27 @@ fn establish_session(
         })
         .collect();
     if devices.len() >= 64 && !devices.contains_key(&source) && displaced.is_empty() {
-        return false;
+        // Evict the oldest long-dead device unseen for over an hour before rejecting.
+        let stale_addr = devices
+            .iter()
+            .filter(|(_, d)| at >= d.last_seen && at - d.last_seen > STALE_EVICT_SECS)
+            .min_by(|(_, a), (_, b)| a.last_seen.total_cmp(&b.last_seen))
+            .map(|(addr, _)| *addr);
+        if let Some(evict) = stale_addr {
+            if let Some(mut old) = devices.remove(&evict) {
+                remember_session(history, reconnected, &mut old);
+            }
+            for sensor in sensors.values_mut() {
+                if sensor.device_source == Some(evict) {
+                    sensor.device_source = None;
+                    sensor.measurement_valid = false;
+                    sensor.hold_valid = false;
+                    sensor.continuity_since = None;
+                }
+            }
+        } else {
+            return false;
+        }
     }
     for address in displaced {
         if let Some(mut device) = devices.remove(&address) {
@@ -357,22 +426,39 @@ fn establish_session(
             }
         }
     }
+    let short_name = short_device_name(&identity);
     for sensor in sensors.values_mut() {
-        if sensor.view.id.starts_with(&(identity.clone() + "/")) {
+        if sensor
+            .view
+            .id
+            .strip_prefix(identity.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+        {
             sensor.device_source = Some(source);
             sensor.measurement_valid = false;
             sensor.hold_valid = false;
             sensor.continuity_since = None;
             sensor.drain_pending = false;
             sensor.drain_rotation = None;
+            sensor.pending_accel = None;
+            sensor.last_accel = None;
+            sensor.view.acceleration = None;
+            sensor.view.rssi_dbm = None;
+            sensor.view.temperature_c = None;
+            sensor.view.firmware = firmware.clone();
+            sensor.view.label = format!("{short_name} · {}", sensor.sensor_id);
         }
     }
     let device = devices.entry(source).or_default();
     device.lineage = false;
     device.pending_prior = history.remove(&identity);
     device.name = identity;
+    device.short_name = short_name;
     device.firmware = firmware;
     device.mac_known = mac_known;
+    device.rssi_dbm = None;
+    device.sensor_temperature.clear();
+    device.sensor_keys.clear();
     device.sensor_status.clear();
     device.last_sequence = None;
     device.drain_gap = false;
@@ -383,7 +469,7 @@ fn establish_session(
 }
 
 fn datagram_type_bucket(packet_type: u32) -> u32 {
-    if packet_type <= 32 || matches!(packet_type, 100 | 101 | 200) {
+    if packet_type <= 32 || matches!(packet_type, 100 | 101 | 105 | 200) {
         packet_type
     } else {
         OTHER_DATAGRAM_TYPE
@@ -633,7 +719,7 @@ pub struct TrackerHub {
     pub malformed: u64,
     /// Datagram types from validated sources only; unknown types share one bucket.
     pub datagram_types: BTreeMap<u32, u64>,
-    pub payload_types: BTreeMap<String, u64>,
+    pub payload_types: BTreeMap<&'static str, u64>,
     pub sequence_missing: u64,
     pub sequence_duplicates: u64,
     pub sequence_out_of_order: u64,
@@ -642,6 +728,9 @@ pub struct TrackerHub {
     /// Identities whose session restarted without proof of the same IMU boot.
     pub reconnected: Vec<String>,
     pub taps: Vec<String>,
+    /// Standalone acceleration samples (e.g. during firmware rotation suppression)
+    /// forwarded to tap detection without fabricating rotation samples.
+    pub standalone_accelerations: Vec<AccelerationEvent>,
     pub revocations: BTreeMap<String, bool>,
     capture: Option<WireCapture>,
     pub capture_error: Option<String>,
@@ -673,6 +762,20 @@ fn packet_label(packet: &Packet) -> &'static str {
         Packet::Position { .. } => "position",
         Packet::ProtocolChange { .. } => "protocol_change",
         Packet::RawImu { .. } => "raw_imu",
+        Packet::Telemetry { packet_type: 2, .. } => "gyro",
+        Packet::Telemetry { packet_type: 5, .. } => "magnetometer",
+        Packet::Telemetry {
+            packet_type: 6 | 7, ..
+        } => "raw_calibration",
+        Packet::Telemetry { packet_type: 8, .. } => "config",
+        Packet::Telemetry { packet_type: 9, .. } => "raw_magnetometer",
+        Packet::Telemetry {
+            packet_type: 25, ..
+        } => "pause_status",
+        Packet::Telemetry {
+            packet_type: 105, ..
+        } => "inspection_telemetry",
+        Packet::Telemetry { .. } => "telemetry",
         Packet::Unknown { .. } => "unknown",
     }
 }
@@ -690,16 +793,14 @@ pub fn firmware_to_tracking(q: [f32; 4]) -> Option<[f32; 4]> {
     Some((Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2) * q.normalize()).to_array())
 }
 
-fn sensor_id_for(device: &Device, source: SocketAddr, sensor_id: u8) -> String {
-    format!(
-        "{}/{}",
+fn sensor_key_for(device: &mut Device, source: SocketAddr, sensor_id: u8) -> &str {
+    device.sensor_keys.entry(sensor_id).or_insert_with(|| {
         if device.name.is_empty() {
-            source.ip().to_string()
+            format!("{}/{}", source.ip(), sensor_id)
         } else {
-            device.name.clone()
-        },
-        sensor_id
-    )
+            format!("{}/{}", device.name, sensor_id)
+        }
+    })
 }
 
 impl TrackerHub {
@@ -766,6 +867,7 @@ impl TrackerHub {
             receive_dropped: 0,
             reconnected: Vec::new(),
             taps: Vec::new(),
+            standalone_accelerations: Vec::new(),
             revocations: BTreeMap::new(),
             capture,
             capture_error,
@@ -876,6 +978,7 @@ impl TrackerHub {
                 sensor.view.orientation = q;
                 sensor.view.packets += 1;
                 sensor.mark_measured(at);
+                sensor.measured_this_poll = true;
                 device.lineage = true;
                 measurements.push(Measurement {
                     id: id.clone(),
@@ -883,6 +986,7 @@ impl TrackerHub {
                     acceleration: None,
                     at,
                     provenance: tracking_core::SensorProvenance::Measured,
+                    tap_acceleration_fed: false,
                 });
             }
         }
@@ -974,7 +1078,43 @@ impl TrackerHub {
                     device.sensor_status.insert(sensor_id, 2);
                     revoke_sensor(&mut self.sensors, &mut self.revocations, source, sensor_id);
                 }
-                Packet::Battery { level, .. } => device.battery = Some(level.clamp(0., 1.)),
+                Packet::Battery { level, .. } => {
+                    if let Some(normalized) = normalize_battery_level(level) {
+                        device.battery = Some(normalized);
+                        for sensor in self.sensors.values_mut() {
+                            if sensor.device_source == Some(source) {
+                                sensor.view.battery = Some(normalized);
+                            }
+                        }
+                    }
+                }
+                Packet::Signal {
+                    sensor_id,
+                    rssi_dbm,
+                } => {
+                    device.rssi_dbm = Some(rssi_dbm);
+                    if sensor_id == 255 {
+                        for sensor in self.sensors.values_mut() {
+                            if sensor.device_source == Some(source) {
+                                sensor.view.rssi_dbm = Some(rssi_dbm);
+                            }
+                        }
+                    } else {
+                        let id = sensor_key_for(device, source, sensor_id);
+                        if let Some(sensor) = self.sensors.get_mut(id) {
+                            sensor.view.rssi_dbm = Some(rssi_dbm);
+                        }
+                    }
+                }
+                Packet::Temperature { sensor_id, celsius } => {
+                    if plausible_temperature_c(celsius) {
+                        device.sensor_temperature.insert(sensor_id, celsius);
+                        let id = sensor_key_for(device, source, sensor_id);
+                        if let Some(sensor) = self.sensors.get_mut(id) {
+                            sensor.view.temperature_c = Some(celsius);
+                        }
+                    }
+                }
                 Packet::Rotation {
                     sensor_id,
                     data_type: 1,
@@ -993,10 +1133,10 @@ impl TrackerHub {
                     {
                         continue;
                     }
-                    let id = sensor_id_for(device, source, sensor_id);
+                    let id = sensor_key_for(device, source, sensor_id);
                     match (
                         firmware_to_tracking(quaternion_xyzw),
-                        self.sensors.get_mut(&id),
+                        self.sensors.get_mut(id),
                     ) {
                         (Some(q), Some(sensor)) => sensor.drain_rotation = Some(q),
                         (None, _) => {
@@ -1065,6 +1205,7 @@ impl TrackerHub {
                 identity,
                 info.firmware.clone(),
                 info.mac.is_some(),
+                at,
             ) {
                 return;
             }
@@ -1123,10 +1264,12 @@ impl TrackerHub {
         for reply in tracker_protocol::session_replies(&message) {
             let _ = self.socket.send_to(&reply, source);
         }
+        let bundle_start = measurements.len();
+        let mut bundle_pending_accels: Vec<String> = Vec::new();
         for packet in message.packets {
             *self
                 .payload_types
-                .entry(packet_label(&packet).to_owned())
+                .entry(packet_label(&packet))
                 .or_default() += 1;
             match packet {
                 Packet::Handshake(_) => {} // handled before endpoint registration
@@ -1152,7 +1295,43 @@ impl TrackerHub {
                     device.sensor_status.insert(sensor_id, 2);
                     revoke_sensor(&mut self.sensors, &mut self.revocations, source, sensor_id);
                 }
-                Packet::Battery { level, .. } => device.battery = Some(level.clamp(0., 1.)),
+                Packet::Battery { level, .. } => {
+                    if let Some(normalized) = normalize_battery_level(level) {
+                        device.battery = Some(normalized);
+                        for sensor in self.sensors.values_mut() {
+                            if sensor.device_source == Some(source) {
+                                sensor.view.battery = Some(normalized);
+                            }
+                        }
+                    }
+                }
+                Packet::Signal {
+                    sensor_id,
+                    rssi_dbm,
+                } => {
+                    device.rssi_dbm = Some(rssi_dbm);
+                    if sensor_id == 255 {
+                        for sensor in self.sensors.values_mut() {
+                            if sensor.device_source == Some(source) {
+                                sensor.view.rssi_dbm = Some(rssi_dbm);
+                            }
+                        }
+                    } else {
+                        let id = sensor_key_for(device, source, sensor_id);
+                        if let Some(sensor) = self.sensors.get_mut(id) {
+                            sensor.view.rssi_dbm = Some(rssi_dbm);
+                        }
+                    }
+                }
+                Packet::Temperature { sensor_id, celsius } => {
+                    if plausible_temperature_c(celsius) {
+                        device.sensor_temperature.insert(sensor_id, celsius);
+                        let id = sensor_key_for(device, source, sensor_id);
+                        if let Some(sensor) = self.sensors.get_mut(id) {
+                            sensor.view.temperature_c = Some(celsius);
+                        }
+                    }
+                }
                 Packet::Rotation {
                     sensor_id,
                     data_type: 1,
@@ -1177,13 +1356,45 @@ impl TrackerHub {
                         self.malformed += 1;
                         continue;
                     };
-                    let id = sensor_id_for(device, source, sensor_id);
+                    let id = sensor_key_for(device, source, sensor_id).to_owned();
                     if self.sensors.len() >= 128 && !self.sensors.contains_key(&id) {
-                        continue;
+                        let stale_sensor = self
+                            .sensors
+                            .iter()
+                            .filter(|(_, s)| {
+                                s.device_source.is_none()
+                                    || (at >= s.last_rotation
+                                        && at - s.last_rotation > STALE_EVICT_SECS)
+                            })
+                            .min_by(|(_, a), (_, b)| a.last_rotation.total_cmp(&b.last_rotation))
+                            .map(|(k, _)| k.clone());
+                        if let Some(evict) = stale_sensor {
+                            self.sensors.remove(&evict);
+                        } else {
+                            continue;
+                        }
                     }
-                    let sensor = self.sensors.entry(id.clone()).or_default();
+                    let is_new = !self.sensors.contains_key(&id);
+                    let sensor = self.sensors.entry(id.clone()).or_insert_with(|| {
+                        let mut s = Sensor::default();
+                        s.view.id = id.clone();
+                        s.view.label = format!("{} · {}", device.short_name, sensor_id);
+                        s.view.firmware = device.firmware.clone();
+                        s.view.battery = device.battery;
+                        s.view.rssi_dbm = device.rssi_dbm;
+                        s.view.temperature_c = device.sensor_temperature.get(&sensor_id).copied();
+                        s
+                    });
                     sensor.device_source = Some(source);
                     sensor.sensor_id = sensor_id;
+                    if !is_new {
+                        if sensor.view.id.is_empty() {
+                            sensor.view.id = id.clone();
+                        }
+                        if sensor.view.label.is_empty() {
+                            sensor.view.label = format!("{} · {}", device.short_name, sensor_id);
+                        }
+                    }
                     if !sensor.hold_valid {
                         sensor.continuity_since = Some(at);
                     }
@@ -1194,62 +1405,108 @@ impl TrackerHub {
                     if sensor.hold_valid {
                         self.revocations.remove(&id);
                     }
-                    sensor.view.id = id.clone();
-                    sensor.view.label = format!(
-                        "{} · {}",
-                        device
-                            .name
-                            .chars()
-                            .rev()
-                            .take(8)
-                            .collect::<String>()
-                            .chars()
-                            .rev()
-                            .collect::<String>(),
-                        sensor_id
-                    );
-                    sensor.view.firmware = device.firmware.clone();
                     sensor.view.orientation = q;
-                    sensor.view.battery = device.battery;
+                    if device.battery.is_some() {
+                        sensor.view.battery = device.battery;
+                    }
+                    if sensor.view.rssi_dbm.is_none() {
+                        sensor.view.rssi_dbm = device.rssi_dbm;
+                    }
+                    if sensor.view.temperature_c.is_none() {
+                        sensor.view.temperature_c =
+                            device.sensor_temperature.get(&sensor_id).copied();
+                    }
                     sensor.view.packets += 1;
                     sensor.mark_measured(at);
+                    sensor.measured_this_poll = true;
                     device.lineage = true;
-                    if let Packet::RotationAcceleration { acceleration, .. } = packet {
-                        sensor.view.acceleration = Some(acceleration);
-                        sensor.last_accel = Some(at);
-                        sensor.view.acceleration_packets += 1;
-                    }
+                    let (acceleration, tap_acceleration_fed) =
+                        if let Packet::RotationAcceleration { acceleration, .. } = packet {
+                            sensor.pending_accel = None;
+                            if acceleration.iter().all(|v| v.is_finite()) {
+                                sensor.view.acceleration = Some(acceleration);
+                                sensor.last_accel = Some(at);
+                                sensor.view.acceleration_packets += 1;
+                                (Some(acceleration), false)
+                            } else {
+                                (None, false)
+                            }
+                        } else if let Some((acc, t, tap_fed)) = sensor.pending_accel.take()
+                            && at >= t
+                            && at - t < 0.25
+                        {
+                            (Some(acc), tap_fed)
+                        } else {
+                            (None, false)
+                        };
                     measurements.push(Measurement {
                         id,
                         orientation: q,
-                        acceleration: if sensor.last_accel.is_some_and(|t| at - t < 0.25) {
-                            sensor.view.acceleration
-                        } else {
-                            None
-                        },
+                        acceleration,
                         at,
                         provenance: tracking_core::SensorProvenance::Measured,
+                        tap_acceleration_fed,
                     });
                 }
                 Packet::Acceleration {
                     sensor_id,
                     acceleration,
                 } => {
-                    let id = sensor_id_for(device, source, sensor_id);
+                    if !acceleration.iter().all(|v| v.is_finite()) {
+                        self.malformed += 1;
+                        continue;
+                    }
+                    let id = sensor_key_for(device, source, sensor_id).to_owned();
                     if let Some(sensor) = self.sensors.get_mut(&id) {
                         sensor.view.acceleration = Some(acceleration);
                         sensor.last_accel = Some(at);
                         sensor.view.acceleration_packets += 1;
+                        // If a Rotation for this sensor already appeared in this
+                        // same bundle without acceleration, pair them directly.
+                        if let Some(existing) = measurements[bundle_start..]
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.id == id && m.acceleration.is_none())
+                        {
+                            existing.acceleration = Some(acceleration);
+                            existing.tap_acceleration_fed = false;
+                            sensor.pending_accel = None;
+                        } else {
+                            sensor.pending_accel = Some((acceleration, at, false));
+                            if !bundle_pending_accels.iter().any(|k| k == &id) {
+                                bundle_pending_accels.push(id);
+                            }
+                        }
                     }
                 }
                 Packet::Tap { sensor_id, bits } if bits & 0x40 != 0 => {
-                    let id = format!("{}/{}", device.name, sensor_id);
+                    let id = sensor_key_for(device, source, sensor_id).to_owned();
                     if let Some(sensor) = self.sensors.get_mut(&id) {
                         sensor.view.last_tap_seconds = Some(at as f32);
                     }
                     self.taps.push(id);
                 }
                 _ => {}
+            }
+        }
+        // Any Acceleration packet not consumed by a Rotation in this same
+        // datagram is forwarded to tap detection immediately (so firmware
+        // rotation suppression never hides taps), while remaining single-use
+        // in `pending_accel` for a subsequent Rotation within 0.25 s.
+        for id in bundle_pending_accels {
+            if let Some(sensor) = self.sensors.get_mut(&id)
+                && let Some((acceleration, accel_at, tap_fed)) = &mut sensor.pending_accel
+                && !*tap_fed
+            {
+                *tap_fed = true;
+                if sensor.measurement_valid {
+                    self.standalone_accelerations.push(AccelerationEvent {
+                        id,
+                        acceleration: *acceleration,
+                        orientation: sensor.view.orientation,
+                        at: *accel_at,
+                    });
+                }
             }
         }
     }
@@ -1284,8 +1541,8 @@ impl TrackerHub {
             }
         }
         self.receive_dropped = self.dropped.load(Ordering::Relaxed);
-        let measured_ids: BTreeSet<_> = measurements.iter().map(|m| m.id.clone()).collect();
         for (id, sensor) in &mut self.sensors {
+            let measured = std::mem::take(&mut sensor.measured_this_poll);
             let Some(device) = sensor
                 .device_source
                 .and_then(|source| self.devices.get(&source))
@@ -1299,7 +1556,7 @@ impl TrackerHub {
             {
                 sensor.revoke_hold(id, &mut self.revocations);
             }
-            if measured_ids.contains(id) || !held_eligible(sensor, device, now) {
+            if measured || !held_eligible(sensor, device, now) {
                 continue;
             }
             measurements.push(Measurement {
@@ -1316,6 +1573,7 @@ impl TrackerHub {
                     // No sequence gap that could have hidden a rotation since continuity began.
                     sequence_contiguous: true,
                 },
+                tap_acceleration_fed: false,
             });
         }
         if now - self.last_capture_flush >= 1.0 || now < self.last_capture_flush {
@@ -1331,7 +1589,9 @@ impl TrackerHub {
             self.last_heartbeat = now;
             for (addr, device) in &self.devices {
                 if now - device.last_seen < 10. {
-                    let _ = self.socket.send_to(&tracker_protocol::heartbeat(), addr);
+                    let _ = self
+                        .socket
+                        .send_to(&tracker_protocol::HEARTBEAT_PACKET, addr);
                 }
             }
         }
@@ -1350,6 +1610,15 @@ impl TrackerHub {
                 v.transport_invalidated = !s.measurement_valid || s.drain_pending;
                 v.acceleration_age_seconds = s.last_accel.map(|t| (now - t).max(0.) as f32);
                 if let Some(device) = s.device_source.and_then(|source| self.devices.get(&source)) {
+                    if device.battery.is_some() {
+                        v.battery = device.battery;
+                    }
+                    if v.rssi_dbm.is_none() {
+                        v.rssi_dbm = device.rssi_dbm;
+                    }
+                    if v.temperature_c.is_none() {
+                        v.temperature_c = device.sensor_temperature.get(&s.sensor_id).copied();
+                    }
                     v.device_packet_age_seconds = Some((now - device.last_seen).max(0.) as f32);
                     v.device_packets = device.accepted_packets;
                     v.device_sequence_missing = device.sequence_missing;
@@ -1747,7 +2016,8 @@ mod tests {
             source,
             identity.clone(),
             info.firmware.clone(),
-            true
+            true,
+            1.0,
         ));
         let device = devices.get_mut(&source).unwrap();
         device.lineage = true;
@@ -1772,7 +2042,8 @@ mod tests {
             next,
             identity.clone(),
             info.firmware.clone(),
-            true
+            true,
+            2.0,
         ));
         assert!(!devices.contains_key(&source));
         assert_eq!(
@@ -1906,5 +2177,146 @@ mod tests {
     fn bad_quaternions_rejected() {
         assert!(firmware_to_tracking([0.; 4]).is_none());
         assert!(firmware_to_tracking([f32::INFINITY, 0., 0., 1.]).is_none());
+    }
+
+    fn accel_packet(sequence: u64, sensor_id: u8, xyz: [f32; 3]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(13);
+        for v in xyz {
+            payload.extend(v.to_be_bytes());
+        }
+        payload.push(sensor_id);
+        datagram(4, sequence, &payload)
+    }
+
+    #[test]
+    fn known_telemetry_keeps_hold_and_updates_stationary_battery_rssi_and_temp() {
+        let (mut hub, tx) = connected("0.7.2", 0);
+        // Known non-rotation packets (pause/status 25 and inspection subtype 2)
+        // must NOT revoke FirmwareHeld, and type 105 has its own bucket.
+        send(&tx, datagram(25, 3, &[1]), 1.1);
+        send(&tx, datagram(105, 4, &[2, 0, 1]), 1.2);
+        // Stationary battery update (2-float voltage + fraction) propagates to views.
+        let mut bat = Vec::new();
+        bat.extend(3.85f32.to_be_bytes());
+        bat.extend(0.64f32.to_be_bytes());
+        send(&tx, datagram(12, 5, &bat), 1.3);
+        // Legacy 1-float voltage-only packet must not overwrite battery with 100%.
+        send(&tx, datagram(12, 6, &3.9f32.to_be_bytes()), 1.35);
+        // Device-wide RSSI (sensor_id 255) and per-sensor temperature.
+        send(&tx, datagram(19, 7, &[255, (-62i8) as u8]), 1.4);
+        let mut temp = vec![0u8];
+        temp.extend(33.5f32.to_be_bytes());
+        send(&tx, datagram(20, 8, &temp), 1.45);
+
+        let out = hub.poll(1.5);
+        assert!(held(&out), "known telemetry must not revoke FirmwareHeld");
+        assert!(hub.revocations.is_empty());
+        assert_eq!(hub.datagram_types.get(&105), Some(&1));
+        assert_eq!(hub.payload_types.get("pause_status"), Some(&1));
+        assert_eq!(hub.payload_types.get("inspection_telemetry"), Some(&1));
+
+        let view = &hub.views(1.5)[0];
+        assert!((view.battery.unwrap() - 0.64).abs() < 1e-6);
+        assert_eq!(view.rssi_dbm, Some(-62));
+        assert_eq!(view.temperature_c, Some(33.5));
+    }
+
+    #[test]
+    fn acceleration_is_single_use_pairs_in_bundles_and_forwards_when_standalone() {
+        let (mut hub, tx) = connected("0.7.2", 0);
+        // 1. Standalone Acceleration packet while rotation is suppressed:
+        //    forwarded via standalone_accelerations without fabricating a rotation.
+        send(&tx, accel_packet(3, 0, [0.0, 0.0, -12.0]), 1.10);
+        let out = hub.poll(1.10);
+        assert!(
+            out.iter()
+                .all(|m| !matches!(m.provenance, tracking_core::SensorProvenance::Measured))
+        );
+        assert_eq!(hub.standalone_accelerations.len(), 1);
+        assert_eq!(hub.standalone_accelerations[0].acceleration, [0.0, 0.0, -12.0]);
+        hub.standalone_accelerations.clear();
+
+        // 2. Subsequent Rotation consumes pending_accel ONCE (marked tap_fed=true);
+        //    the next Rotation gets None (never repeats the old acceleration!).
+        send(&tx, rotation(4, 0, 0.2), 1.15);
+        send(&tx, rotation(5, 0, 0.25), 1.16);
+        let out = hub.poll(1.16);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].acceleration, Some([0.0, 0.0, -12.0]));
+        assert!(out[0].tap_acceleration_fed);
+        assert_eq!(out[1].acceleration, None);
+
+        // 3. Bundle [Rotation, Acceleration] in one datagram pairs directly.
+        let rot = rotation(0, 0, 0.3);
+        let acc = accel_packet(0, 0, [1.0, -2.0, 3.0]);
+        let mut bundle = Vec::new();
+        bundle.extend(((4 + rot.len() - 12) as u16).to_be_bytes());
+        bundle.extend(17u32.to_be_bytes());
+        bundle.extend(&rot[12..]);
+        bundle.extend(((4 + acc.len() - 12) as u16).to_be_bytes());
+        bundle.extend(4u32.to_be_bytes());
+        bundle.extend(&acc[12..]);
+        send(&tx, datagram(100, 6, &bundle), 1.20);
+        let out = hub.poll(1.20);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].acceleration, Some([1.0, -2.0, 3.0]));
+        assert!(!out[0].tap_acceleration_fed);
+        assert!(hub.standalone_accelerations.is_empty());
+    }
+
+    #[test]
+    fn stale_devices_are_evicted_when_endpoint_table_hits_cap() {
+        let mut devices = BTreeMap::new();
+        let mut sensors = BTreeMap::new();
+        let mut history = BTreeMap::new();
+        let mut reconnected = Vec::new();
+        for i in 0..64u16 {
+            let src: SocketAddr = format!("10.0.0.1:{}", 10000 + i).parse().unwrap();
+            assert!(establish_session(
+                Session {
+                    devices: &mut devices,
+                    sensors: &mut sensors,
+                    history: &mut history,
+                    reconnected: &mut reconnected,
+                },
+                src,
+                format!("00:00:00:00:00:{i:02x}"),
+                "0.7.2".into(),
+                true,
+                10.0,
+            ));
+            devices.get_mut(&src).unwrap().last_seen = 10.0 + f64::from(i);
+        }
+        // All 64 are recent at t = 100 s -> reject new endpoint.
+        let extra: SocketAddr = "10.0.0.2:20000".parse().unwrap();
+        assert!(!establish_session(
+            Session {
+                devices: &mut devices,
+                sensors: &mut sensors,
+                history: &mut history,
+                reconnected: &mut reconnected,
+            },
+            extra,
+            "aa:bb:cc:dd:ee:01".into(),
+            "0.7.2".into(),
+            true,
+            100.0,
+        ));
+        // At t = 4000 s (> 3600 s stale), oldest dead device is evicted.
+        assert!(establish_session(
+            Session {
+                devices: &mut devices,
+                sensors: &mut sensors,
+                history: &mut history,
+                reconnected: &mut reconnected,
+            },
+            extra,
+            "aa:bb:cc:dd:ee:01".into(),
+            "0.7.2".into(),
+            true,
+            4000.0,
+        ));
+        assert_eq!(devices.len(), 64);
+        assert!(devices.contains_key(&extra));
     }
 }

@@ -138,83 +138,92 @@ def main():
     output = pathlib.Path(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    # Windows defaults can permit two binds; explicitly refuse port sharing.
-    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.settimeout(0.1)
     try:
-        sock.bind(("0.0.0.0", 6969))
-    except OSError as exc:
-        raise SystemExit(f"UDP 6969 unavailable; leave the existing owner running: {exc}")
-    peers = {}
-    start = time.monotonic()
-    next_heartbeat = start
-    next_discovery = start
-    malformed = 0
-    sampled = collections.Counter()
-    header = lambda kind: struct.pack(">IQ", kind, 0)
-    handshake = b"\x03Hey OVR =D 5".ljust(64, b"\0")
-    with (output / "samples.jsonl").open("w", encoding="utf-8") as capture:
-        while time.monotonic() - start < args.seconds:
-            now = time.monotonic()
-            if now >= next_discovery:
-                for destination in destinations:
-                    sock.sendto(header(0), (destination, 6969))
-                # SlimeVR firmware accepts the special server handshake while
-                # searching. Target only explicitly supplied known tracker IPs.
-                for known_peer in args.peer:
-                    if (known_peer, 6969) not in peers:
-                        sock.sendto(handshake, (known_peer, 6969))
-                next_discovery = now + 2
-            if now >= next_heartbeat:
-                for address in peers:
-                    sock.sendto(header(1), address)
-                next_heartbeat = now + 0.5
-            try:
-                data, address = sock.recvfrom(4096)
-            except socket.timeout:
-                continue
-            if address[0] in local_ips or not any(ipaddress.ip_address(address[0]) in n for n in networks):
-                continue
-            try:
-                kind, sequence, packets = decode(data)
-            except (ValueError, struct.error, IndexError):
-                malformed += 1
-                continue
-            if address not in peers and not any(p[0] == 3 for p in packets):
-                continue
-            peer = peers.setdefault(address, dict(alias=f"tracker-{len(peers)+1}",
-                endpoint=list(address), packet_counts=collections.Counter(),
-                first_seconds=now-start, last_seconds=now-start, latest={}, sequence_gaps=0,
-                sequence_reorders=0, previous_sequence=None))
-            previous = peer["previous_sequence"]
-            # A reconnect handshake resets the session counter. Ping echoes have sequence 0.
-            if kind == 3:
-                peer["previous_sequence"] = sequence
-            elif sequence > 0:
-                if previous is not None and sequence > previous:
-                    peer["sequence_gaps"] += max(0, sequence-previous-1)
-                elif previous is not None and sequence <= previous:
-                    peer["sequence_reorders"] += 1
-                peer["previous_sequence"] = max(sequence, previous or 0)
-            peer["last_seconds"] = now-start
-            for packet_type, fields in packets:
-                peer["packet_counts"][str(packet_type)] += 1
-                peer["latest"][str(packet_type)] = fields
-                if packet_type == 3:
-                    sock.sendto(handshake, address)
-                elif packet_type == 15:
-                    sock.sendto(struct.pack(">IBB", 15, fields["sensor_id"], fields["status"]), address)
-                elif packet_type == 22:
-                    sock.sendto(header(22) + b"\x01", address)  # bundle100 support
-            sample_key = (address, kind)
-            if sampled[sample_key] < args.samples_per_type:
-                capture.write(json.dumps(dict(elapsed_seconds=now-start, alias=peer["alias"],
-                    endpoint=list(address), packet_type=kind, sequence=sequence,
-                    datagram_hex=data.hex(), packets=packets)) + "\n")
-                sampled[sample_key] += 1
-    sock.close()
+        # Windows defaults can permit two binds; explicitly refuse port sharing.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.1)
+        try:
+            sock.bind(("0.0.0.0", 6969))
+        except OSError as exc:
+            raise SystemExit(f"UDP 6969 unavailable; leave the existing owner running: {exc}")
+        peers = {}
+        start = time.monotonic()
+        next_heartbeat = start
+        next_discovery = start
+        malformed = 0
+        sampled = collections.Counter()
+        header = lambda kind: struct.pack(">IQ", kind, 0)
+        handshake = b"\x03Hey OVR =D 5".ljust(64, b"\0")
+        with (output / "samples.jsonl").open("w", encoding="utf-8") as capture:
+            while time.monotonic() - start < args.seconds:
+                now = time.monotonic()
+                if now >= next_discovery:
+                    for destination in destinations:
+                        sock.sendto(header(0), (destination, 6969))
+                    # SlimeVR firmware accepts the special server handshake while
+                    # searching. Target only explicitly supplied known tracker IPs.
+                    for known_peer in args.peer:
+                        if (known_peer, 6969) not in peers:
+                            sock.sendto(handshake, (known_peer, 6969))
+                    next_discovery = now + 2
+                if now >= next_heartbeat:
+                    for address in peers:
+                        sock.sendto(header(1), address)
+                    next_heartbeat = now + 0.5
+                try:
+                    data, address = sock.recvfrom(4096)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    winerr = getattr(exc, "winerror", None)
+                    if winerr in (10040, 10054):  # WSAEMSGSIZE, WSAECONNRESET
+                        if winerr == 10040:
+                            malformed += 1
+                        continue
+                    raise
+                if address[0] in local_ips or not any(ipaddress.ip_address(address[0]) in n for n in networks):
+                    continue
+                try:
+                    kind, sequence, packets = decode(data)
+                except (ValueError, struct.error, IndexError):
+                    malformed += 1
+                    continue
+                if address not in peers and not any(p[0] == 3 for p in packets):
+                    continue
+                peer = peers.setdefault(address, dict(alias=f"tracker-{len(peers)+1}",
+                    endpoint=list(address), packet_counts=collections.Counter(),
+                    first_seconds=now-start, last_seconds=now-start, latest={}, sequence_gaps=0,
+                    sequence_reorders=0, previous_sequence=None))
+                previous = peer["previous_sequence"]
+                # A reconnect handshake resets the session counter. Ping echoes have sequence 0.
+                if kind == 3:
+                    peer["previous_sequence"] = sequence
+                elif sequence > 0:
+                    if previous is not None and sequence > previous:
+                        peer["sequence_gaps"] += max(0, sequence-previous-1)
+                    elif previous is not None and sequence <= previous:
+                        peer["sequence_reorders"] += 1
+                    peer["previous_sequence"] = max(sequence, previous or 0)
+                peer["last_seconds"] = now-start
+                for packet_type, fields in packets:
+                    peer["packet_counts"][str(packet_type)] += 1
+                    peer["latest"][str(packet_type)] = fields
+                    if packet_type == 3:
+                        sock.sendto(handshake, address)
+                    elif packet_type == 15:
+                        sock.sendto(struct.pack(">IBB", 15, fields["sensor_id"], fields["status"]), address)
+                    elif packet_type == 22:
+                        sock.sendto(header(22) + b"\x01", address)  # bundle100 support
+                sample_key = (address, kind)
+                if sampled[sample_key] < args.samples_per_type:
+                    capture.write(json.dumps(dict(elapsed_seconds=now-start, alias=peer["alias"],
+                        endpoint=list(address), packet_type=kind, sequence=sequence,
+                        datagram_hex=data.hex(), packets=packets)) + "\n")
+                    sampled[sample_key] += 1
+    finally:
+        sock.close()
     summary = dict(captured_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
         duration_seconds=time.monotonic()-start, malformed_datagrams=malformed, trackers=list(peers.values()))
     for peer in summary["trackers"]:

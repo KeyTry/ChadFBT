@@ -9,6 +9,8 @@ pub const TRACKER_PORT: u16 = 6969;
 pub const MAX_DATAGRAM_SIZE: usize = 65_507;
 pub const MAX_BUNDLE_PACKETS: usize = 512;
 pub const SERVER_HEARTBEAT_INTERVAL_MS: u64 = 500;
+/// Fixed 12-byte server-to-tracker heartbeat datagram (packet type 1, sequence 0).
+pub const HEARTBEAT_PACKET: [u8; 12] = [0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Datagram {
@@ -70,7 +72,7 @@ pub enum Packet {
     SensorInfo(SensorInfo),
     Battery {
         voltage: Option<f32>,
-        level: f32,
+        level: Option<f32>,
     },
     Signal {
         sensor_id: u8,
@@ -120,6 +122,14 @@ pub enum Packet {
         accel: InspectionValues,
         magnetometer: InspectionValues,
         accuracies: [u8; 3],
+    },
+    /// Documented SlimeVR telemetry/control packet that this receiver does not
+    /// interpret directly (e.g. legacy gyro, magnetometer, raw calibration,
+    /// config, pause/status, or inspection fused/correction subtypes). Distinct
+    /// from [`Packet::Unknown`] so it does not break compatibility assumptions.
+    Telemetry {
+        packet_type: u32,
+        subtype: Option<u8>,
     },
     Unknown {
         packet_type: u32,
@@ -290,6 +300,10 @@ fn parse_payload(kind: u32, data: &[u8], base: usize) -> Result<Packet, ParseErr
             quaternion_xyzw: r.quaternion()?,
             calibration: 0,
         },
+        2 | 5 | 6 | 7 | 8 | 9 | 25 => Packet::Telemetry {
+            packet_type: kind,
+            subtype: None,
+        },
         3 => {
             if data.is_empty() {
                 Packet::Handshake(Handshake {
@@ -346,14 +360,21 @@ fn parse_payload(kind: u32, data: &[u8], base: usize) -> Result<Packet, ParseErr
         12 => {
             let first = r.float()?;
             if r.remaining() == 0 {
-                Packet::Battery {
-                    voltage: None,
-                    level: first,
+                if first > 1.5 {
+                    Packet::Battery {
+                        voltage: Some(first),
+                        level: None,
+                    }
+                } else {
+                    Packet::Battery {
+                        voltage: None,
+                        level: Some(first),
+                    }
                 }
             } else {
                 Packet::Battery {
                     voltage: Some(first),
-                    level: r.float()?,
+                    level: Some(r.float()?),
                 }
             }
         }
@@ -481,6 +502,10 @@ fn parse_payload(kind: u32, data: &[u8], base: usize) -> Result<Packet, ParseErr
                 accuracies: [a0, a1, a2],
             }
         }
+        105 if matches!(data.first(), Some(2 | 3)) => Packet::Telemetry {
+            packet_type: 105,
+            subtype: data.first().copied(),
+        },
         200 => Packet::ProtocolChange {
             protocol: r.u8()?,
             version: r.u8()?,
@@ -508,7 +533,7 @@ fn server_packet(kind: u32, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 pub fn heartbeat() -> Vec<u8> {
-    server_packet(1, &[])
+    HEARTBEAT_PACKET.to_vec()
 }
 pub fn discovery() -> Vec<u8> {
     server_packet(0, &[])
@@ -780,5 +805,73 @@ mod tests {
             seq.observe(1, false),
             SequenceObservation::Next { missing: 0 }
         );
+    }
+    #[test]
+    fn known_telemetry_packets_are_distinct_from_unknown() {
+        for kind in [2u32, 5, 6, 7, 8, 9, 25] {
+            assert_eq!(
+                parse_datagram(&packet(kind, &[1, 2, 3, 4])).unwrap().packets[0],
+                Packet::Telemetry {
+                    packet_type: kind,
+                    subtype: None
+                },
+                "packet type {kind}"
+            );
+        }
+        for subtype in [2u8, 3] {
+            assert_eq!(
+                parse_datagram(&packet(105, &[subtype, 0, 1]))
+                    .unwrap()
+                    .packets[0],
+                Packet::Telemetry {
+                    packet_type: 105,
+                    subtype: Some(subtype)
+                },
+                "inspection subtype {subtype}"
+            );
+        }
+        assert!(matches!(
+            parse_datagram(&packet(105, &[99, 0])).unwrap().packets[0],
+            Packet::Unknown {
+                packet_type: 105,
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn battery_distinguishes_legacy_voltage_fraction_and_two_float_payloads() {
+        assert_eq!(
+            parse_datagram(&packet(12, &3.9f32.to_be_bytes()))
+                .unwrap()
+                .packets[0],
+            Packet::Battery {
+                voltage: Some(3.9),
+                level: None
+            }
+        );
+        assert_eq!(
+            parse_datagram(&packet(12, &0.75f32.to_be_bytes()))
+                .unwrap()
+                .packets[0],
+            Packet::Battery {
+                voltage: None,
+                level: Some(0.75)
+            }
+        );
+        let mut two = Vec::new();
+        two.extend(4.05f32.to_be_bytes());
+        two.extend(0.82f32.to_be_bytes());
+        assert_eq!(
+            parse_datagram(&packet(12, &two)).unwrap().packets[0],
+            Packet::Battery {
+                voltage: Some(4.05),
+                level: Some(0.82)
+            }
+        );
+        assert!(parse_datagram(&packet(12, &f32::NAN.to_be_bytes())).is_err());
+    }
+    #[test]
+    fn heartbeat_const_matches_heartbeat_vec() {
+        assert_eq!(HEARTBEAT_PACKET.as_slice(), heartbeat().as_slice());
     }
 }

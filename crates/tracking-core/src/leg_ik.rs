@@ -531,14 +531,21 @@ fn forward_lean(rotation: Quat) -> f32 {
 /// enough to keep the prior in a squat, and a seated wearer who is upright or
 /// leaning back loses it.
 fn upright_leg_weight(thigh: Quat, calf: Quat, spine: Quat, cfg: &LegIkConfig) -> f32 {
-    let (Some(thigh), Some(calf)) = (valid_rotation(thigh), valid_rotation(calf)) else {
-        return 0.0;
-    };
     let bowed = smoothstep(
         cfg.squat_bow_start_tilt_rad,
         cfg.squat_bow_full_tilt_rad,
         forward_lean(spine),
     );
+    upright_leg_weight_with_bow(thigh, calf, bowed, cfg).0
+}
+
+/// Returns `(upright_weight, calf_tilt_weight)` for a precomputed `bowed` spine
+/// weight so callers with two legs avoid recomputing `forward_lean(spine)` and
+/// `axis_tilt(calf)`.
+fn upright_leg_weight_with_bow(thigh: Quat, calf: Quat, bowed: f32, cfg: &LegIkConfig) -> (f32, f32) {
+    let (Some(thigh), Some(calf)) = (valid_rotation(thigh), valid_rotation(calf)) else {
+        return (0.0, 0.0);
+    };
     let thigh_weight = 1.0
         - smoothstep(
             cfg.support_thigh_full_tilt_rad,
@@ -551,7 +558,7 @@ fn upright_leg_weight(thigh: Quat, calf: Quat, spine: Quat, cfg: &LegIkConfig) -
             cfg.flat_zero_tilt_rad,
             axis_tilt(calf),
         );
-    thigh_weight.max(bowed) * calf_weight
+    (thigh_weight.max(bowed) * calf_weight, calf_weight)
 }
 
 /// How far a flexed torso can be wrong, from the tilts of the chest and of the
@@ -583,8 +590,7 @@ pub struct TorsoFlexion {
 
 /// 1 while a tilted segment's anatomical forward axis points level or downward
 /// (forward or sideways lean), fading linearly to 0 for a straight backward lean.
-fn bow_weight(rotation: Quat, tilt: f32) -> f32 {
-    let sin = tilt.sin();
+fn bow_weight_from_sin(rotation: Quat, sin: f32) -> f32 {
     match valid_rotation(rotation) {
         Some(q) if sin > 1.0e-3 => (1.0 - (q * Vec3::NEG_Z).y / sin).clamp(0.0, 1.0),
         _ => 0.0,
@@ -599,6 +605,10 @@ impl TorsoFlexion {
         chest_to_hip_m: f32,
     ) -> Self {
         let (chest, spine) = (axis_tilt(chest_rotation), axis_tilt(spine_rotation));
+        let (chest_sin, chest_cos) = chest.sin_cos();
+        let (spine_sin, spine_cos) = spine.sin_cos();
+        let chest_bow = bow_weight_from_sin(chest_rotation, chest_sin);
+        let spine_bow = bow_weight_from_sin(spine_rotation, spine_sin);
         let n = if neck_to_chest_m.is_finite() {
             neck_to_chest_m.max(0.0)
         } else {
@@ -609,13 +619,15 @@ impl TorsoFlexion {
         } else {
             0.0
         };
+        let n_v = n * (1.0 - chest_cos);
+        let h_v = h * (1.0 - spine_cos);
+        let n_h = n * chest_sin;
+        let h_h = h * spine_sin;
         let flexion = Self {
-            vertical_m: n * (1.0 - chest.cos()) + h * (1.0 - spine.cos()),
-            horizontal_m: n * chest.sin() + h * spine.sin(),
-            bow_vertical_m: n * (1.0 - chest.cos()) * bow_weight(chest_rotation, chest)
-                + h * (1.0 - spine.cos()) * bow_weight(spine_rotation, spine),
-            bow_horizontal_m: n * chest.sin() * bow_weight(chest_rotation, chest)
-                + h * spine.sin() * bow_weight(spine_rotation, spine),
+            vertical_m: n_v + h_v,
+            horizontal_m: n_h + h_h,
+            bow_vertical_m: n_v * chest_bow + h_v * spine_bow,
+            bow_horizontal_m: n_h * chest_bow + h_h * spine_bow,
         };
         if flexion.vertical_m.is_finite()
             && flexion.horizontal_m.is_finite()
@@ -997,6 +1009,20 @@ impl LegIkSolver {
         .bow_horizontal_m;
         let slack = cfg.torso_slack_gain * bow;
         let deadzone = cfg.anchor_deadzone_m + slack;
+        // Compute spine bow and per-leg upright/calf weights once per frame.
+        let spine_bowed = smoothstep(
+            cfg.squat_bow_start_tilt_rad,
+            cfg.squat_bow_full_tilt_rad,
+            forward_lean(input.spine_rotation),
+        );
+        let leg_weights = [0, 1].map(|s| {
+            upright_leg_weight_with_bow(
+                input.thigh_rotations[s],
+                input.calf_rotations[s],
+                spine_bowed,
+                &cfg,
+            )
+        });
 
         // Step 1: release-offset decay, anchor capture / creep, unplant release.
         let prev_correction = self.correction;
@@ -1034,12 +1060,7 @@ impl LegIkSolver {
                 let above = input.ankles[s].y - input.ankle_to_sole_m;
                 let floor_free =
                     smoothstep(cfg.planted_floor_full_m, cfg.planted_floor_zero_m, above);
-                let upright = upright_leg_weight(
-                    input.thigh_rotations[s],
-                    input.calf_rotations[s],
-                    input.spine_rotation,
-                    &cfg,
-                );
+                let upright = leg_weights[s].0;
                 let free = 1.0 - upright * (1.0 - floor_free);
                 let target = if above <= 0.0 {
                     input.ankles[s].y
@@ -1268,12 +1289,7 @@ impl LegIkSolver {
                     // may bend the knee as before. Folded, seated and lying
                     // legs have no such prior and keep their measured flexion.
                     cfg.knee_flex_slack_rad,
-                    1.0 - upright_leg_weight(
-                        input.thigh_rotations[s],
-                        input.calf_rotations[s],
-                        input.spine_rotation,
-                        &cfg,
-                    ),
+                    1.0 - leg_weights[s].0,
                     // Never below the floor `SupportFloor` keeps FK above, unless
                     // the target itself is lower.
                     if cfg.floor_clamp_enabled {
@@ -1321,9 +1337,7 @@ impl LegIkSolver {
             out.foot_rotations[s] = if let Some(measured) = measured {
                 measured
             } else {
-                let tilt = (calf * Vec3::Y).y.clamp(-1.0, 1.0).acos();
-                let tilt_weight =
-                    1.0 - smoothstep(cfg.flat_full_tilt_rad, cfg.flat_zero_tilt_rad, tilt);
+                let tilt_weight = leg_weights[s].1;
                 let weight = if cfg.flat_foot_enabled {
                     foot.plant_weight * tilt_weight
                 } else {
@@ -1518,7 +1532,7 @@ fn input_valid(input: &LegIkInput) -> bool {
         .chain(input.hip_joints)
         .chain(input.knees)
         .chain(input.ankles);
-    let mut rotations = [input.hip_rotation]
+    let mut rotations = [input.chest_rotation, input.spine_rotation, input.hip_rotation]
         .into_iter()
         .chain(input.thigh_rotations)
         .chain(input.calf_rotations);

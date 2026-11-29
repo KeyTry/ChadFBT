@@ -200,14 +200,6 @@ fn role_name(role: Role) -> String {
 fn role_value(name: &str) -> Option<Role> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
-// Standing origin changes invalidate the calibration frame. Compare against a
-// stable reference, rather than consecutive frames, so slow changes accumulate.
-fn standing_space_changed(reference: &[f32; 12], current: &[f32; 12]) -> bool {
-    reference
-        .iter()
-        .zip(current)
-        .any(|(a, b)| (a - b).abs() > 0.01)
-}
 
 fn target_index(role: TargetRole) -> usize {
     match role {
@@ -220,35 +212,6 @@ fn target_index(role: TargetRole) -> usize {
         TargetRole::LeftElbow => 6,
         TargetRole::RightElbow => 7,
     }
-}
-
-/// Yaw (about +Y) of `standing_new_from_standing_old =
-/// inverse(raw_from_standing_new) * raw_from_standing_old`, when that rotation
-/// is yaw-only within 1 degree.
-/// The result is the `TrackingCore::rebase_standing_space` angle: a fixed raw
-/// point has new standing coordinates equal to the old ones rotated by it.
-/// Translation is ignored because body positions are anchored to the HMD.
-fn standing_rebase_yaw(old: &[f32; 12], new: &[f32; 12]) -> Option<f32> {
-    if !steamvr_bridge::valid_transform(old) || !steamvr_bridge::valid_transform(new) {
-        return None;
-    }
-    let rotation = |m: &[f32; 12]| {
-        glam::DMat3::from_cols(
-            glam::DVec3::new(m[0].into(), m[4].into(), m[8].into()),
-            glam::DVec3::new(m[1].into(), m[5].into(), m[9].into()),
-            glam::DVec3::new(m[2].into(), m[6].into(), m[10].into()),
-        )
-    };
-    // Raw-from-standing rotations are orthonormal: the inverse is the transpose.
-    let relative = rotation(new).transpose() * rotation(old);
-    let up = relative * glam::DVec3::Y;
-    if !up.is_finite() || up.normalize_or_zero().dot(glam::DVec3::Y) < 1.0_f64.to_radians().cos() {
-        return None;
-    }
-    // Forward (-Z) mapped by R_y(yaw) is (-sin yaw, 0, -cos yaw).
-    let forward = relative * glam::DVec3::NEG_Z;
-    let yaw = (-forward.x).atan2(-forward.z) as f32;
-    yaw.is_finite().then_some(yaw)
 }
 
 /// Estimator switches applied to a clone of the tracking configuration.
@@ -281,6 +244,7 @@ fn config_with_estimator(
         ));
     }
     let mut next = config.clone();
+    next.enable_stationary_yaw_hold = settings.stationary_yaw_hold;
     let estimator = &mut next.estimator;
     estimator.enable_prediction = settings.prediction;
     estimator.prediction_lead_secs = lead_secs;
@@ -313,12 +277,7 @@ fn steamvr_poses(
         poses[target_index(t.role)] = steamvr_bridge::Pose {
             valid: enabled && t.valid,
             position: t.position,
-            rotation: [
-                t.orientation_xyzw[3],
-                t.orientation_xyzw[0],
-                t.orientation_xyzw[1],
-                t.orientation_xyzw[2],
-            ],
+            rotation: steamvr_bridge::xyzw_to_wxyz(t.orientation_xyzw),
             linear_velocity: t.linear_velocity,
             angular_velocity: t.angular_velocity,
         };
@@ -344,8 +303,9 @@ fn anchor_transition(
     if last == Some((frame.session, frame.sequence)) {
         return AnchorTransition::Duplicate;
     }
-    let space_changed = reference
-        .is_some_and(|previous| standing_space_changed(previous, &frame.raw_from_standing));
+    let space_changed = reference.is_some_and(|previous| {
+        steamvr_bridge::standing_space_changed(previous, &frame.raw_from_standing)
+    });
     if last.is_some_and(|(session, _)| session != frame.session) {
         return AnchorTransition::SessionChanged { space_changed };
     }
@@ -366,7 +326,8 @@ fn tracking_space_event(
     reference: Option<&[f32; 12]>,
     current: &[f32; 12],
 ) -> Option<Option<f32>> {
-    let transform_yaw = || reference.and_then(|old| standing_rebase_yaw(old, current));
+    let transform_yaw =
+        || reference.and_then(|old| steamvr_bridge::standing_rebase_yaw(old, current));
     match transition {
         AnchorTransition::Duplicate | AnchorTransition::Updated => None,
         AnchorTransition::SpaceChanged
@@ -749,17 +710,32 @@ fn preserve_unusable_profile(path: &Path) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Runs on a short-lived thread: filesystem lookup plus process creation.
-fn spawn_anchor_helper() -> io::Result<Child> {
+fn anchor_helper_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().unwrap_or_default();
     let candidates = [
         exe.with_file_name("chadfbt-anchors.exe"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../driver/build/chadfbt-anchors.exe"),
     ];
-    let Some(path) = candidates.iter().find(|p| p.exists()) else {
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// Helper flag for SteamVR role assignment: `--assign-all-roles` when elbows
+/// are included (10-point setups with upper-arm trackers), `--assign-core-roles`
+/// for 6-tracker setups.
+fn steamvr_role_assignment_flag(all_roles: bool) -> &'static str {
+    if all_roles {
+        "--assign-all-roles"
+    } else {
+        "--assign-core-roles"
+    }
+}
+
+/// Runs on a short-lived thread: filesystem lookup plus process creation.
+fn spawn_anchor_helper() -> io::Result<Child> {
+    let Some(path) = anchor_helper_path() else {
         return Err(io::Error::from(io::ErrorKind::NotFound));
     };
-    let mut command = ProcessCommand::new(path);
+    let mut command = ProcessCommand::new(&path);
     command
         .current_dir(path.parent().unwrap())
         .stdin(Stdio::null())
@@ -771,6 +747,47 @@ fn spawn_anchor_helper() -> io::Result<Child> {
         command.creation_flags(0x08000000);
     }
     command.spawn()
+}
+
+/// Runs `chadfbt-anchors.exe --assign-core-roles` or `--assign-all-roles` on a
+/// short-lived background thread and returns a human-readable summary message.
+fn run_role_assignment(all_roles: bool) -> String {
+    let Some(path) = anchor_helper_path() else {
+        return "SteamVR anchor helper is missing; cannot assign SteamVR tracker roles.".into();
+    };
+    let flag = steamvr_role_assignment_flag(all_roles);
+    let mut command = ProcessCommand::new(&path);
+    command
+        .arg(flag)
+        .current_dir(path.parent().unwrap())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    match command.output() {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            if output.status.success() {
+                let summary = stdout.lines().last().unwrap_or("SteamVR tracker roles updated.");
+                format!("SteamVR role assignment ({flag}): {summary}")
+            } else {
+                let detail = if !stderr.is_empty() {
+                    stderr
+                } else if !stdout.is_empty() {
+                    stdout
+                } else {
+                    output.status.to_string()
+                };
+                format!("SteamVR role assignment ({flag}) failed: {detail}")
+            }
+        }
+        Err(error) => format!("Cannot run SteamVR role assignment ({flag}): {error}"),
+    }
 }
 
 fn write_profile_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -799,27 +816,41 @@ enum ReconnectEffect {
 
 /// Classifies restarted tracker identities against the assignments. A core
 /// role anywhere in the batch wins over optional ones.
-fn reconnect_effect(identities: &[String], assignments: &[RoleAssignment]) -> ReconnectEffect {
-    let affected: Vec<&RoleAssignment> = assignments
-        .iter()
-        .filter(|a| {
-            identities
-                .iter()
-                .any(|identity| a.sensor_id.starts_with(&format!("{identity}/")))
-        })
-        .collect();
-    if affected.is_empty() {
-        ReconnectEffect::None
-    } else if affected.iter().any(|a| Role::CORE.contains(&a.role)) {
-        ReconnectEffect::Core
-    } else {
-        ReconnectEffect::Optional(
-            affected
-                .into_iter()
-                .map(|a| (a.sensor_id.clone(), a.role))
-                .collect(),
-        )
+fn reconnect_effect_iter<'a>(
+    identities: &[String],
+    assignments: impl IntoIterator<Item = (Role, &'a str)>,
+) -> ReconnectEffect {
+    let mut core = false;
+    let mut optional = Vec::new();
+    for (role, sensor_id) in assignments {
+        let matched = identities.iter().any(|identity| {
+            sensor_id
+                .strip_prefix(identity.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if matched {
+            if Role::CORE.contains(&role) {
+                core = true;
+            } else {
+                optional.push((sensor_id.to_owned(), role));
+            }
+        }
     }
+    if core {
+        ReconnectEffect::Core
+    } else if !optional.is_empty() {
+        ReconnectEffect::Optional(optional)
+    } else {
+        ReconnectEffect::None
+    }
+}
+
+#[cfg(test)]
+fn reconnect_effect(identities: &[String], assignments: &[RoleAssignment]) -> ReconnectEffect {
+    reconnect_effect_iter(
+        identities,
+        assignments.iter().map(|a| (a.role, a.sensor_id.as_str())),
+    )
 }
 
 /// How an anchor-helper exit is reported.
@@ -1062,6 +1093,79 @@ pub fn start() -> (AppHandle, thread::JoinHandle<()>) {
     (handle, worker)
 }
 
+/// Cached VRChat OSC loopback destination (`127.0.0.1:9000`).
+const OSC_DEST: std::net::SocketAddrV4 =
+    std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 9000);
+/// Minimum margin before the fixed calibration deadline required before
+/// mutating tracking-core state on a synchronous capture/finish attempt.
+const CALIBRATION_DEADLINE_MARGIN_SECS: f64 = 0.05;
+
+struct LoadedSettings {
+    core: TrackingCore,
+    estimator: EstimatorSettings,
+    gesture: bool,
+    audio_mode: AudioMode,
+    taps: TapRecognizer,
+    calibration_method: CalibrationMethod,
+    output_mode: OutputMode,
+    auto_eye_height: bool,
+    notes: Vec<String>,
+}
+
+/// Parses and validates a saved profile atomically against a fresh `TrackingCore`.
+/// If parsing, config validation, or `restore_profile` fails, returns `Err`
+/// without mutating any caller state so defaults remain completely intact.
+fn load_saved_settings(bytes: &[u8]) -> Result<LoadedSettings, String> {
+    let settings: Settings =
+        serde_json::from_slice(bytes).map_err(|e| format!("Profile could not be loaded: {e}"))?;
+    let mut notes = Vec::new();
+    let mut estimator = EstimatorSettings::default();
+    let mut config = TrackingConfig {
+        enable_joint_yaw_correction: settings.correction,
+        enable_preview_motion: settings.desktop_motion,
+        ..TrackingConfig::default()
+    };
+    match config_with_estimator(&config, &settings.estimator) {
+        Ok(next) => {
+            estimator = settings.estimator;
+            config = next;
+        }
+        Err(error) => {
+            notes.push(format!(
+                "Saved estimator settings ignored ({error}); using defaults."
+            ));
+            config = config_with_estimator(&config, &estimator).expect("valid estimator defaults");
+        }
+    }
+    let taps = match TapRecognizer::new(settings.tap_gestures) {
+        Ok(recognizer) => recognizer,
+        Err(error) => {
+            notes.push(format!(
+                "Saved tap gesture thresholds ignored ({error}); using defaults."
+            ));
+            TapRecognizer::default()
+        }
+    };
+    let mut profile = settings.profile;
+    if let Some(note) = normalize_profile_dimensions(&mut profile.anthropometrics) {
+        notes.push(note);
+    }
+    let mut core = TrackingCore::new(config).map_err(|e| format!("Profile rejected: {e}"))?;
+    core.restore_profile(profile)
+        .map_err(|e| format!("Profile rejected: {e}"))?;
+    Ok(LoadedSettings {
+        core,
+        estimator,
+        gesture: settings.gesture,
+        audio_mode: settings.audio_mode,
+        taps,
+        calibration_method: settings.calibration_method,
+        output_mode: settings.output_mode,
+        auto_eye_height: settings.auto_eye_height,
+        notes,
+    })
+}
+
 struct Worker {
     state: Arc<Mutex<Snapshot>>,
     commands: mpsc::Receiver<Command>,
@@ -1069,6 +1173,7 @@ struct Worker {
     hub: Option<TrackerHub>,
     bridge: Option<steamvr_bridge::Bridge>,
     osc: Option<UdpSocket>,
+    osc_bundle: outputs::OscBundle,
     origin: Instant,
     anchors: Anchors,
     raw_from_standing: [f32; 12],
@@ -1086,6 +1191,9 @@ struct Worker {
     presence: HeadsetPresence,
     /// Sink used by the last publish.
     sink: OutputSink,
+    /// True after a valid SteamVR target frame was sent, so we send exactly
+    /// one invalidation frame when leaving SteamVR output and then stay silent.
+    steamvr_was_active: bool,
     /// Shutting down: nothing valid is published any more.
     suspended: bool,
     /// The current calibration request is a desktop calibration (latched
@@ -1126,8 +1234,13 @@ struct Worker {
     profile_locked: bool,
     save_pending: bool,
     last_save_at: f64,
+    /// Cached once at startup from `CHADFBT_NO_HELPER`.
+    no_helper: bool,
     helper: Option<Child>,
     helper_spawn: Option<mpsc::Receiver<io::Result<Child>>>,
+    helper_exit_rx: Option<mpsc::Receiver<HelperExit>>,
+    role_assign_rx: Option<mpsc::Receiver<String>>,
+    helper_warned_missing: bool,
     helper_next_try: f64,
     helper_next_message: f64,
     helper_started_at: f64,
@@ -1203,43 +1316,20 @@ impl Worker {
                     ));
                     None
                 }
-                Ok(bytes) => match serde_json::from_slice::<Settings>(&bytes) {
-                    Err(e) => Some(format!("Profile could not be loaded: {e}")),
-                    Ok(settings) => {
-                        let mut config = core.config().clone();
-                        config.enable_joint_yaw_correction = settings.correction;
-                        config.enable_preview_motion = settings.desktop_motion;
-                        gesture = settings.gesture;
-                        audio_mode = settings.audio_mode;
-                        match TapRecognizer::new(settings.tap_gestures) {
-                            Ok(recognizer) => taps = recognizer,
-                            Err(error) => messages.push(format!(
-                                "Saved tap gesture thresholds ignored ({error}); using defaults."
-                            )),
-                        }
-                        calibration_method = settings.calibration_method;
-                        output_mode = settings.output_mode;
-                        auto_eye_height = settings.auto_eye_height;
-                        match config_with_estimator(&config, &settings.estimator) {
-                            Ok(next) => {
-                                estimator = settings.estimator;
-                                config = next;
-                            }
-                            Err(error) => messages.push(format!(
-                                "Saved estimator settings ignored ({error}); using defaults."
-                            )),
-                        }
-                        let mut profile = settings.profile;
-                        if let Some(note) =
-                            normalize_profile_dimensions(&mut profile.anthropometrics)
-                        {
-                            messages.push(note);
-                        }
-                        core.set_config(config)
-                            .and_then(|_| core.restore_profile(profile))
-                            .err()
-                            .map(|e| format!("Profile rejected: {e}"))
+                Ok(bytes) => match load_saved_settings(&bytes) {
+                    Ok(loaded) => {
+                        core = loaded.core;
+                        estimator = loaded.estimator;
+                        gesture = loaded.gesture;
+                        audio_mode = loaded.audio_mode;
+                        taps = loaded.taps;
+                        calibration_method = loaded.calibration_method;
+                        output_mode = loaded.output_mode;
+                        auto_eye_height = loaded.auto_eye_height;
+                        messages.extend(loaded.notes);
+                        None
                     }
+                    Err(reason) => Some(reason),
                 },
             };
             if let Some(reason) = unusable {
@@ -1274,11 +1364,15 @@ impl Worker {
                 None
             }
         };
-        let osc = UdpSocket::bind(("127.0.0.1", 0)).ok();
-        let session = SystemTime::now()
+        let osc = UdpSocket::bind(("127.0.0.1", 0)).ok().inspect(|socket| {
+            let _ = socket.set_nonblocking(true);
+        });
+        let session = (SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos() as u64;
+            .as_nanos() as u64)
+            .max(1);
+        let no_helper = std::env::var_os("CHADFBT_NO_HELPER").is_some();
         Self {
             state,
             commands,
@@ -1286,6 +1380,7 @@ impl Worker {
             hub,
             bridge,
             osc,
+            osc_bundle: outputs::OscBundle::new(),
             origin,
             anchors: Anchors::default(),
             raw_from_standing: [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.],
@@ -1297,6 +1392,7 @@ impl Worker {
             output_mode,
             presence: HeadsetPresence::default(),
             sink: OutputSink::Off,
+            steamvr_was_active: false,
             suspended: false,
             request_preview: false,
             auto_eye_height,
@@ -1320,8 +1416,12 @@ impl Worker {
             profile_locked,
             save_pending: false,
             last_save_at: f64::NEG_INFINITY,
+            no_helper,
             helper: None,
             helper_spawn: None,
+            helper_exit_rx: None,
+            role_assign_rx: None,
+            helper_warned_missing: false,
             helper_next_try: 0.,
             helper_next_message: 0.,
             helper_started_at: 0.,
@@ -1452,9 +1552,45 @@ impl Worker {
         }
     }
 
+    fn handle_helper_exit(&mut self, now: f64, outcome: HelperExit) {
+        match outcome {
+            // Routine: SteamVR not running, starting up, or shutting down.
+            HelperExit::Routine => self.helper_failures = 0,
+            HelperExit::Failed(text) => {
+                self.helper_failures = self.helper_failures.saturating_add(1);
+                if self.helper_failures >= HELPER_FAILURES_BEFORE_MESSAGE
+                    && now >= self.helper_next_message
+                {
+                    self.message(text);
+                    self.helper_next_message = now + HELPER_MESSAGE_INTERVAL_SECS;
+                }
+            }
+        }
+    }
+
     fn helper_tick(&mut self, now: f64) {
+        if let Some(pending) = &self.role_assign_rx {
+            match pending.try_recv() {
+                Ok(text) => {
+                    self.role_assign_rx = None;
+                    self.message(text);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.role_assign_rx = None,
+            }
+        }
+        if let Some(pending) = &self.helper_exit_rx {
+            match pending.try_recv() {
+                Ok(outcome) => {
+                    self.helper_exit_rx = None;
+                    self.handle_helper_exit(now, outcome);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.helper_exit_rx = None,
+            }
+        }
         // Enables isolated offline smoke tests without initializing the OpenVR runtime.
-        if std::env::var_os("CHADFBT_NO_HELPER").is_some() {
+        if self.no_helper {
             return;
         }
         if let Some(child) = &mut self.helper {
@@ -1465,7 +1601,7 @@ impl Worker {
                 .unwrap_or(f64::NEG_INFINITY)
                 .max(self.helper_started_at);
             let stalled = self.bridge.is_some() && now - last_frame > HELPER_STALL_SECS;
-            let outcome = match child.try_wait() {
+            match child.try_wait() {
                 Ok(None) if !stalled => {
                     if self
                         .last_anchor_received_at
@@ -1476,36 +1612,60 @@ impl Worker {
                     return;
                 }
                 Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    HelperExit::Failed(format!(
-                        "SteamVR anchor helper sent nothing for {HELPER_STALL_SECS:.0} s and was restarted"
-                    ))
+                    if let Some(mut stalled_child) = self.helper.take() {
+                        let _ = thread::Builder::new()
+                            .name("chadfbt-helper-reap".into())
+                            .spawn(move || {
+                                let _ = stalled_child.kill();
+                                let _ = stalled_child.wait();
+                            });
+                    }
+                    self.helper_next_try = self.helper_next_try.min(now + 1.0);
+                    self.handle_helper_exit(
+                        now,
+                        HelperExit::Failed(format!(
+                            "SteamVR anchor helper sent nothing for {HELPER_STALL_SECS:.0} s and was restarted"
+                        )),
+                    );
                 }
                 Ok(Some(status)) => {
-                    let mut detail = String::new();
-                    if let Some(stderr) = child.stderr.take() {
-                        let _ = stderr.take(4096).read_to_string(&mut detail);
+                    let stderr = self.helper.take().and_then(|mut c| c.stderr.take());
+                    self.helper_next_try = self.helper_next_try.min(now + 1.0);
+                    if let Some(stderr) = stderr {
+                        let (tx, rx) = mpsc::channel();
+                        let spawned = thread::Builder::new()
+                            .name("chadfbt-helper-stderr".into())
+                            .spawn(move || {
+                                let mut detail = String::new();
+                                let _ = stderr.take(4096).read_to_string(&mut detail);
+                                let _ = tx.send(helper_exit(
+                                    status.success(),
+                                    &status.to_string(),
+                                    detail.trim(),
+                                ));
+                            });
+                        if spawned.is_ok() {
+                            self.helper_exit_rx = Some(rx);
+                        } else {
+                            self.handle_helper_exit(
+                                now,
+                                helper_exit(status.success(), &status.to_string(), ""),
+                            );
+                        }
+                    } else {
+                        self.handle_helper_exit(
+                            now,
+                            helper_exit(status.success(), &status.to_string(), ""),
+                        );
                     }
-                    helper_exit(status.success(), &status.to_string(), detail.trim())
                 }
                 Err(error) => {
-                    HelperExit::Failed(format!("Cannot inspect SteamVR anchor helper: {error}"))
-                }
-            };
-            self.helper = None;
-            self.helper_next_try = self.helper_next_try.min(now + 1.0);
-            match outcome {
-                // Routine: SteamVR not running, starting up, or shutting down.
-                HelperExit::Routine => self.helper_failures = 0,
-                HelperExit::Failed(text) => {
-                    self.helper_failures = self.helper_failures.saturating_add(1);
-                    if self.helper_failures >= HELPER_FAILURES_BEFORE_MESSAGE
-                        && now >= self.helper_next_message
-                    {
-                        self.message(text);
-                        self.helper_next_message = now + HELPER_MESSAGE_INTERVAL_SECS;
-                    }
+                    self.helper = None;
+                    self.helper_next_try = self.helper_next_try.min(now + 1.0);
+                    self.handle_helper_exit(
+                        now,
+                        HelperExit::Failed(format!("Cannot inspect SteamVR anchor helper: {error}")),
+                    );
                 }
             }
         }
@@ -1520,8 +1680,8 @@ impl Worker {
                 Ok(Err(e)) => {
                     self.helper_spawn = None;
                     if e.kind() == io::ErrorKind::NotFound {
-                        // Only after the first attempt, as before.
-                        if self.helper_next_try < 6. {
+                        if !self.helper_warned_missing {
+                            self.helper_warned_missing = true;
                             self.message("SteamVR anchor helper is missing. Build or use the complete portable bundle.");
                         }
                     } else if now >= self.helper_next_message {
@@ -1695,6 +1855,21 @@ impl Worker {
             self.motion_status = Some(status);
             return now;
         }
+        // Guard before mutating tracking-core state so a stalled worker near
+        // the deadline rejects cleanly without wiping any valid prior state.
+        let pre_clock = self.clock();
+        if pre_clock - now > self.core.config().stale_after_secs
+            || !self
+                .calibration_request
+                .within_deadline(pre_clock, CALIBRATION_DEADLINE_MARGIN_SECS)
+        {
+            self.motion_status = Some(status);
+            self.calibration_request.motion_finish_result(
+                pre_clock,
+                Err("Movement finish paused too close to the deadline.".into()),
+            );
+            return pre_clock;
+        }
         let result = self
             .core
             .finish_motion_calibration(now)
@@ -1726,11 +1901,10 @@ impl Worker {
             let message = self.calibration_view(completed_at).message;
             self.message(message);
             self.save();
-        } else {
-            // Committed after the fixed deadline: never keep a late result.
-            self.core.clear_calibration();
-            self.write_record(&Record::Clear { at: completed_at });
         }
+        // If a rare stall crossed the deadline after `finish_motion_calibration`
+        // already succeeded at `now`, never call `clear_calibration()` and wipe
+        // the valid calibration; replay also retains `MotionFinish`.
         completed_at
     }
 
@@ -2070,11 +2244,10 @@ impl Worker {
 
     fn tracker_role_label(&self, id: &str) -> &'static str {
         self.core
-            .export_profile()
-            .assignments
+            .assignments()
             .iter()
-            .find(|a| a.sensor_id == id)
-            .map_or("an unassigned tracker", |a| core_role_label(a.role))
+            .find(|(_, sensor_id)| sensor_id.as_str() == id)
+            .map_or("an unassigned tracker", |(&role, _)| core_role_label(role))
     }
 
     fn calibration_tick(&mut self, now: f64) {
@@ -2086,6 +2259,22 @@ impl Worker {
             self.calibration_audio_tick(later);
             return;
         }
+        // Reject before mutating tracking-core state if the clock already
+        // paused past freshness or too close to the fixed deadline.
+        let pre_clock = self.clock();
+        if pre_clock - now > self.core.config().stale_after_secs
+            || !self
+                .calibration_request
+                .within_deadline(pre_clock, CALIBRATION_DEADLINE_MARGIN_SECS)
+        {
+            self.calibration_request.attempt_result(
+                pre_clock,
+                Err("Capture paused too long; waiting for current measurements.".into()),
+            );
+            self.calibration_audio_tick(pre_clock);
+            return;
+        }
+        let had_prior_calibration = self.core.calibration_forward().is_some();
         let previous_config = self.core.config().clone();
         let mut adopted_height = None;
         let result = match self.calibration_request_kind {
@@ -2180,16 +2369,36 @@ impl Worker {
             self.calibration_audio_tick(later);
             return;
         } else if succeeded {
-            // A synchronous operation may cross the fixed deadline. Never keep
-            // or publish its late capture, and do not persist it as a success.
-            // A height it adopted is discarded with it (nothing was recorded).
-            if self.calibration_request_kind == CalibrationRequestKind::StandingHeight
-                || adopted_height.is_some()
-            {
+            // A synchronous operation crossed the fixed deadline after mutating
+            // core state. For StandingHeight, revert only the config and never
+            // clear a valid calibration. For pose captures, only clear when
+            // there was no prior calibration; otherwise keep the valid state
+            // intact and record the operation so replay stays consistent.
+            if self.calibration_request_kind == CalibrationRequestKind::StandingHeight {
                 let _ = self.core.set_config(previous_config);
+            } else if !had_prior_calibration {
+                if adopted_height.is_some() {
+                    let _ = self.core.set_config(previous_config);
+                }
+                self.core.clear_calibration();
+                self.write_record(&Record::Clear { at: completed_at });
+            } else {
+                match self.calibration_request_kind {
+                    CalibrationRequestKind::NeutralPose | CalibrationRequestKind::MotionPose => {
+                        if adopted_height.is_some() {
+                            self.record_configuration(now);
+                        }
+                        self.write_record(&Record::Calibrate {
+                            at: now,
+                            preview: self.request_preview,
+                        });
+                    }
+                    CalibrationRequestKind::ForwardPose => {
+                        self.write_record(&Record::ForwardCalibrate { at: now });
+                    }
+                    CalibrationRequestKind::StandingHeight => {}
+                }
             }
-            self.core.clear_calibration();
-            self.write_record(&Record::Clear { at: completed_at });
         }
         self.calibration_audio_tick(completed_at);
     }
@@ -2205,8 +2414,16 @@ impl Worker {
                     now,
                     "Body assignments changed. Start a new countdown when ready.",
                 );
-                let mut assignments = self.core.export_profile().assignments;
-                assignments.retain(|a| a.sensor_id != id);
+                let mut assignments: Vec<RoleAssignment> = self
+                    .core
+                    .assignments()
+                    .iter()
+                    .filter(|(_, sensor_id)| sensor_id.as_str() != id)
+                    .map(|(&role, sensor_id)| RoleAssignment {
+                        sensor_id: sensor_id.clone(),
+                        role,
+                    })
+                    .collect();
                 if let Some(role) = role.and_then(|s| role_value(&s)) {
                     assignments.retain(|a| a.role != role);
                     assignments.push(RoleAssignment {
@@ -2446,6 +2663,22 @@ impl Worker {
                     Err(e) => self.message(format!("Diagnostics export failed: {e}")),
                 }
             }
+            Command::AssignSteamVrRoles { all_roles } => {
+                if self.role_assign_rx.is_some() {
+                    self.message("SteamVR role assignment is already running.");
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    let spawned = thread::Builder::new()
+                        .name("chadfbt-role-assign".into())
+                        .spawn(move || {
+                            let _ = tx.send(run_role_assignment(all_roles));
+                        });
+                    match spawned {
+                        Ok(_) => self.role_assign_rx = Some(rx),
+                        Err(e) => self.message(format!("Cannot run SteamVR role assignment: {e}")),
+                    }
+                }
+            }
         }
         true
     }
@@ -2510,23 +2743,26 @@ impl Worker {
             // A new helper session (SteamVR restarted) or a transform change
             // is routine. It is reported to the core as a possible event; the
             // headset's standing-space continuity decides (never a clear).
+            // In Desktop-only mode the headset is ignored completely.
             if let Some(transform_yaw) = tracking_space_event(
                 &transition,
                 self.standing_reference.as_ref(),
                 &frame.raw_from_standing,
             ) {
-                self.core.note_tracking_space_event(now, transform_yaw);
-                self.write_record(&Record::TrackingSpaceEvent {
-                    at: now,
-                    transform_yaw_radians: transform_yaw,
-                });
-                if self.calibration_request_kind == CalibrationRequestKind::StandingHeight
-                    && active_calibration_phase(self.calibration_request.view(now).phase)
-                {
-                    self.invalidate_calibration_request(
-                        now,
-                        "The headset session or standing floor changed. Start a new height countdown.",
-                    );
+                if !self.output_mode.ignores_headset() {
+                    self.core.note_tracking_space_event(now, transform_yaw);
+                    self.write_record(&Record::TrackingSpaceEvent {
+                        at: now,
+                        transform_yaw_radians: transform_yaw,
+                    });
+                    if self.calibration_request_kind == CalibrationRequestKind::StandingHeight
+                        && active_calibration_phase(self.calibration_request.view(now).phase)
+                    {
+                        self.invalidate_calibration_request(
+                            now,
+                            "The headset session or standing floor changed. Start a new height countdown.",
+                        );
+                    }
                 }
                 self.standing_reference = Some(frame.raw_from_standing);
             }
@@ -2542,7 +2778,7 @@ impl Worker {
             let convert = |p: steamvr_bridge::Pose| {
                 Some(AnchorPose {
                     position: p.position,
-                    orientation_xyzw: [p.rotation[1], p.rotation[2], p.rotation[3], p.rotation[0]],
+                    orientation_xyzw: steamvr_bridge::wxyz_to_xyzw(p.rotation),
                     received_at_secs: received_at,
                     valid: p.valid,
                     linear_velocity: Some(p.linear_velocity),
@@ -2568,16 +2804,25 @@ impl Worker {
             self.core.config().anthropometrics.standing_eye_height_m,
         );
         let mut new_data = self.last_anchor_frame != anchor_frame_before;
-        let (measurements, reconnected, taps, notices, revocations) =
+        let (measurements, reconnected, taps, standalone_accels, notices, revocations) =
             if let Some(hub) = &mut self.hub {
                 let samples = hub.poll(now);
                 let reconnected = std::mem::take(&mut hub.reconnected);
                 let taps = std::mem::take(&mut hub.taps);
+                let standalone_accels = std::mem::take(&mut hub.standalone_accelerations);
                 let notices = [hub.capture_error.take(), hub.notice.take()];
                 let revocations = std::mem::take(&mut hub.revocations);
-                (samples, reconnected, taps, notices, revocations)
+                (
+                    samples,
+                    reconnected,
+                    taps,
+                    standalone_accels,
+                    notices,
+                    revocations,
+                )
             } else {
                 (
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
@@ -2588,46 +2833,120 @@ impl Worker {
         for notice in notices.into_iter().flatten() {
             self.message(notice);
         }
-        let assignments = self.core.export_profile().assignments;
         // Only a restarted IMU that carries a core body role voids the
         // calibration; a spare tracker rebooting, or a same-boot Wi-Fi
         // re-handshake, does not. A restarted optional (foot, upper-arm) IMU
         // is handed to the core, which re-acquires or drops only that role.
-        match reconnect_effect(&reconnected, &assignments) {
-            ReconnectEffect::None => {}
-            ReconnectEffect::Core => {
-                self.invalidate_calibration_request(
-                    now,
-                    "An assigned tracker restarted. Start a new countdown after reconnection.",
-                );
-                let was_calibrated = self.core.calibration_forward().is_some();
-                self.core.clear_calibration();
-                self.message("An assigned tracker restarted. Recalibrate before live output.");
-                self.write_record(&Record::Clear { at: now });
-                if was_calibrated {
-                    // The user in the headset hears why tracking stopped.
-                    self.calibration_audio.play(Prompt::say(
-                        Some(Cue::Failure),
-                        voice_prompts::tracker_restarted(self.gesture),
-                    ));
+        if !reconnected.is_empty() {
+            let effect = reconnect_effect_iter(
+                &reconnected,
+                self.core
+                    .assignments()
+                    .iter()
+                    .map(|(&role, id)| (role, id.as_str())),
+            );
+            match effect {
+                ReconnectEffect::None => {}
+                ReconnectEffect::Core => {
+                    self.invalidate_calibration_request(
+                        now,
+                        "An assigned tracker restarted. Start a new countdown after reconnection.",
+                    );
+                    let was_calibrated = self.core.calibration_forward().is_some();
+                    self.core.clear_calibration();
+                    self.message(
+                        "An assigned tracker restarted. Recalibrate before live output.",
+                    );
+                    self.write_record(&Record::Clear { at: now });
+                    if was_calibrated {
+                        // The user in the headset hears why tracking stopped.
+                        self.calibration_audio.play(Prompt::say(
+                            Some(Cue::Failure),
+                            voice_prompts::tracker_restarted(self.gesture),
+                        ));
+                    }
+                }
+                ReconnectEffect::Optional(sensors) => {
+                    // Never mix pre-reboot and post-reboot samples inside an
+                    // active movement calibration session.
+                    if self.core.motion_calibration_active()
+                        || (self.calibration_request_kind == CalibrationRequestKind::MotionPose
+                            && active_calibration_phase(self.calibration_request.view(now).phase))
+                    {
+                        self.invalidate_calibration_request(
+                            now,
+                            "An optional tracker restarted during movement calibration. Start a new calibration once it reconnects.",
+                        );
+                    }
+                    let was_calibrated = self.core.calibration_forward().is_some();
+                    let direction_calibrated = self.core.direction_calibrated();
+                    let certified_before: Vec<Role> = self
+                        .core
+                        .manual_mount_adjustments()
+                        .into_iter()
+                        .filter(|mount| mount.confirmed)
+                        .map(|mount| mount.role)
+                        .collect();
+                    let realigns = self.core.config().estimator.optional_heading.enable_foot;
+                    let mut restarted_roles: Vec<(Role, bool)> = Vec::new();
+                    for (id, _) in sensors {
+                        let Some(role) = self.core.optional_sensor_restarted(&id) else {
+                            continue;
+                        };
+                        let was_certified =
+                            direction_calibrated && certified_before.contains(&role);
+                        self.write_record(&Record::OptionalRestart { at: now, id });
+                        if was_certified {
+                            self.message(voice_prompts::optional_tracker_restarted_text(
+                                role, realigns,
+                            ));
+                        } else {
+                            self.message(voice_prompts::optional_uncalibrated_restarted_text(role));
+                        }
+                        restarted_roles.push((role, was_certified));
+                    }
+                    if !restarted_roles.is_empty() {
+                        self.save();
+                        if was_calibrated {
+                            self.calibration_audio.play(Prompt::say(
+                                None,
+                                voice_prompts::optional_trackers_restarted(
+                                    &restarted_roles,
+                                    realigns,
+                                ),
+                            ));
+                        }
+                    }
                 }
             }
-            ReconnectEffect::Optional(sensors) => {
-                let was_calibrated = self.core.calibration_forward().is_some();
-                let realigns = self.core.config().estimator.optional_heading.enable_foot;
-                for (id, _) in sensors {
-                    let Some(role) = self.core.optional_sensor_restarted(&id) else {
-                        continue;
-                    };
-                    self.write_record(&Record::OptionalRestart { at: now, id });
-                    self.message(voice_prompts::optional_tracker_restarted_text(
-                        role, realigns,
-                    ));
-                    if was_calibrated {
-                        self.calibration_audio.play(Prompt::say(
-                            None,
-                            voice_prompts::optional_tracker_restarted(role, realigns),
-                        ));
+        }
+        if self.gesture {
+            // Forward standalone acceleration packets (e.g. while firmware
+            // suppresses unchanged rotations) directly to tap detection without
+            // fabricating rotation samples into the core.
+            for event in standalone_accels {
+                if let Some(&role) = self
+                    .core
+                    .assignments()
+                    .iter()
+                    .find(|(_, sid)| sid.as_str() == event.id)
+                    .map(|(role, _)| role)
+                {
+                    let torso = matches!(role, Role::Chest | Role::Hip);
+                    self.taps.sample(
+                        &event.id,
+                        torso,
+                        event.at,
+                        event.acceleration,
+                        event.orientation,
+                    );
+                    let known = self.accel_seen_at.len();
+                    match self.accel_seen_at.get_mut(&event.id) {
+                        Some(at) => *at = event.at,
+                        None if known < 64 => {
+                            self.accel_seen_at.insert(event.id, event.at);
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2636,15 +2955,18 @@ impl Worker {
             // Every assigned tracker feeds the tap recogniser (whole-body
             // events are recognised across trackers); only chest/hip taps count.
             if self.gesture
+                && !measurement.tap_acceleration_fed
                 && matches!(
                     measurement.provenance,
                     tracking_core::SensorProvenance::Measured
                 )
                 && let Some(acc) = measurement.acceleration
-                && let Some(role) = assignments
+                && let Some(&role) = self
+                    .core
+                    .assignments()
                     .iter()
-                    .find(|a| a.sensor_id == measurement.id)
-                    .map(|a| a.role)
+                    .find(|(_, sid)| sid.as_str() == measurement.id)
+                    .map(|(role, _)| role)
             {
                 let torso = matches!(role, Role::Chest | Role::Hip);
                 self.taps.sample(
@@ -2671,32 +2993,36 @@ impl Worker {
                 measurement.provenance,
                 tracking_core::SensorProvenance::FirmwareHeld { .. }
             );
+            let received_at = measurement.at;
             let sample = SensorSample {
                 id: measurement.id,
                 orientation_xyzw: measurement.orientation,
-                received_at_secs: measurement.at,
+                received_at_secs: received_at,
                 acceleration_mps2: measurement
                     .acceleration
                     .filter(|a| a.iter().all(|v| v.is_finite())),
                 provenance: measurement.provenance,
             };
-            // A rejected ingest still mutates core state; record every attempt.
-            let rejected = self
-                .core
-                .ingest(sample.clone())
-                .err()
-                .map(|e| e.to_string());
-            if !held && rejected.is_none() {
-                new_data = true;
-                if self.pending_latency.len() < 4096 {
-                    self.pending_latency.push(sample.received_at_secs);
-                }
-            }
             if self.recording.is_some() {
+                // A rejected ingest still mutates core state; record every attempt.
+                let rejected = self
+                    .core
+                    .ingest(sample.clone())
+                    .err()
+                    .map(|e| e.to_string());
+                if !held && rejected.is_none() {
+                    new_data = true;
+                    if self.pending_latency.len() < 4096 {
+                        self.pending_latency.push(received_at);
+                    }
+                }
                 // Accepted held tokens repeat every wake; keep at most one per second.
-                let skip =
-                    held && rejected.is_none()
-                        && self.held_recorded_at.get(&sample.id).is_some_and(|last| {
+                let skip = held
+                    && rejected.is_none()
+                    && self
+                        .held_recorded_at
+                        .get(&sample.id)
+                        .is_some_and(|last| {
                             now - last < HELD_RECORD_INTERVAL_SECS && now >= *last
                         });
                 if !skip {
@@ -2704,6 +3030,14 @@ impl Worker {
                         self.held_recorded_at.insert(sample.id.clone(), now);
                     }
                     self.send_record(Record::Sample { sample, rejected });
+                }
+            } else {
+                let ok = self.core.ingest(sample).is_ok();
+                if !held && ok {
+                    new_data = true;
+                    if self.pending_latency.len() < 4096 {
+                        self.pending_latency.push(received_at);
+                    }
                 }
             }
         }
@@ -2723,9 +3057,9 @@ impl Worker {
             // Firmware double-tap packets stand in for the recogniser only on
             // torso trackers that do not stream acceleration.
             for id in taps {
-                let torso = assignments
-                    .iter()
-                    .any(|a| a.sensor_id == id && matches!(a.role, Role::Chest | Role::Hip));
+                let torso = self.core.assignments().iter().any(|(&role, sid)| {
+                    sid.as_str() == id && matches!(role, Role::Chest | Role::Hip)
+                });
                 let streams_acceleration =
                     self.accel_seen_at.get(&id).is_some_and(|at| now - at < 1.0);
                 if torso && !streams_acceleration {
@@ -2863,41 +3197,45 @@ impl Worker {
     fn publish(&mut self, frame: &TrackingFrame, now: f64) {
         let state = self.publish_state(frame, now);
         self.sink = output_mode::output_sink(self.output_mode, &state);
-        self.sequence += 1;
-        let poses = steamvr_poses(&frame.targets, self.sink == OutputSink::SteamVr);
-        // The bridge sends every pose invalid if this exceeds its 250 ms limit.
-        let pose_age_secs = (self.clock() - frame.at_secs).max(0.0) as f32;
-        let mut send_error = None;
-        if let Some(bridge) = &self.bridge
-            && let Err(error) = bridge.send_targets(&steamvr_bridge::Trackers {
-                session: self.session,
-                sequence: self.sequence,
-                raw_from_standing: self.raw_from_standing,
-                pose_age_secs,
-                apply_angular_velocity: self.estimator.angular_velocity_output,
-                poses,
-            })
-        {
-            send_error = Some(error);
-        }
-        if let Some(error) = send_error {
-            self.bridge_error(now, "target send", error);
+        let send_steamvr = self.sink == OutputSink::SteamVr;
+        if send_steamvr || self.steamvr_was_active {
+            self.sequence += 1;
+            let poses = steamvr_poses(&frame.targets, send_steamvr);
+            // The bridge sends every pose invalid if this exceeds its 250 ms limit.
+            let pose_age_secs = (self.clock() - frame.at_secs).max(0.0) as f32;
+            let mut send_error = None;
+            if let Some(bridge) = &self.bridge
+                && let Err(error) = bridge.send_targets(&steamvr_bridge::Trackers {
+                    session: self.session,
+                    sequence: self.sequence,
+                    raw_from_standing: self.raw_from_standing,
+                    pose_age_secs,
+                    apply_angular_velocity: self.estimator.angular_velocity_output,
+                    poses,
+                })
+            {
+                send_error = Some(error);
+            }
+            if let Some(error) = send_error {
+                self.bridge_error(now, "target send", error);
+            }
+            self.steamvr_was_active = send_steamvr;
         }
         if self.sink == OutputSink::Osc && now >= self.next_osc {
             self.next_osc = advance_deadline(self.next_osc, now, OSC_INTERVAL_SECS);
             if let Some(socket) = &self.osc {
+                self.osc_bundle.clear();
                 for t in frame.targets.iter().filter(|t| t.valid) {
                     if let Some((p, r)) = outputs::unity_pose(t.position, t.orientation_xyzw) {
-                        let id = target_index(t.role) + 1;
-                        for (suffix, value) in [("position", p), ("rotation", r)] {
-                            if let Some(packet) = outputs::osc_vec3(
-                                &format!("/tracking/trackers/{id}/{suffix}"),
-                                value,
-                            ) {
-                                let _ = socket.send_to(&packet, "127.0.0.1:9000");
-                            }
-                        }
+                        let slot = target_index(t.role);
+                        self.osc_bundle
+                            .push_vec3(outputs::TRACKER_POSITION_ADDRESSES[slot], p);
+                        self.osc_bundle
+                            .push_vec3(outputs::TRACKER_ROTATION_ADDRESSES[slot], r);
                     }
+                }
+                if !self.osc_bundle.is_empty() {
+                    let _ = socket.send_to(self.osc_bundle.as_bytes(), OSC_DEST);
                 }
             }
         }
@@ -2905,13 +3243,12 @@ impl Worker {
 
     fn snapshot(&mut self, frame: &TrackingFrame, now: f64, solve_micros: f64) {
         let mut trackers = self.hub.as_ref().map(|h| h.views(now)).unwrap_or_default();
-        let profile = self.core.export_profile();
+        let assignments = self.core.assignments();
         for t in &mut trackers {
-            t.role = profile
-                .assignments
+            t.role = assignments
                 .iter()
-                .find(|a| a.sensor_id == t.id)
-                .map(|a| role_name(a.role));
+                .find(|(_, sid)| sid.as_str() == t.id)
+                .map(|(&role, _)| role_name(role));
         }
         let indices: BTreeMap<_, _> = frame
             .joints
@@ -2920,9 +3257,9 @@ impl Worker {
             .map(|(i, j)| (j.joint, i))
             .collect();
         let fresh = |anchor: &Option<AnchorPose>| {
-            anchor
-                .as_ref()
-                .is_some_and(|a| a.valid && now - a.received_at_secs < 0.25)
+            anchor.as_ref().is_some_and(|a| {
+                a.valid && a.received_at_secs <= now && now - a.received_at_secs < 0.25
+            })
         };
         let recovery = match &frame.recovery {
             tracking_core::RecoveryState::Idle => {
@@ -3095,10 +3432,12 @@ impl Worker {
                 .hub
                 .as_ref()
                 .map_or_else(Default::default, |h| h.datagram_types.clone()),
-            payload_types: self
-                .hub
-                .as_ref()
-                .map_or_else(Default::default, |h| h.payload_types.clone()),
+            payload_types: self.hub.as_ref().map_or_else(Default::default, |h| {
+                h.payload_types
+                    .iter()
+                    .map(|(&k, &v)| (k.to_owned(), v))
+                    .collect()
+            }),
             sequence_missing: self.hub.as_ref().map_or(0, |h| h.sequence_missing),
             sequence_duplicates: self.hub.as_ref().map_or(0, |h| h.sequence_duplicates),
             sequence_out_of_order: self.hub.as_ref().map_or(0, |h| h.sequence_out_of_order),
@@ -3122,7 +3461,11 @@ impl Worker {
             voice_status: self.calibration_audio.voice_status(),
             gesture_status: self.gesture_status.clone(),
         };
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        let previous = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *guard, snapshot)
+        };
+        drop(previous);
     }
 
     fn clock(&self) -> f64 {
@@ -3161,6 +3504,9 @@ impl Worker {
                 self.steamvr_connection_tick(now);
                 self.writer_tick(now);
             }
+            // Take a fresh timestamp right before receiving so datagrams
+            // stamped during housekeeping never appear to arrive in the future.
+            let now = self.clock();
             new_data |= self.receive(now);
             let mut running = true;
             for _ in 0..MAX_COMMANDS_PER_WAKE {
@@ -4289,7 +4635,7 @@ mod tracking_space_tests {
                 old_rotation * turn.inverse(),
                 glam::Vec3::new(1.1, 0.0, 2.4),
             );
-            let yaw = standing_rebase_yaw(&old, &new).unwrap();
+            let yaw = steamvr_bridge::standing_rebase_yaw(&old, &new).unwrap();
             assert!(
                 (yaw.to_degrees() - degrees).abs() < 1e-3,
                 "{degrees}: {}",
@@ -4315,16 +4661,21 @@ mod tracking_space_tests {
             old_rotation * glam::Quat::from_rotation_x(1.5_f32.to_radians()),
             glam::Vec3::ZERO,
         );
-        assert_eq!(standing_rebase_yaw(&old, &tilted), None);
+        assert_eq!(steamvr_bridge::standing_rebase_yaw(&old, &tilted), None);
         let slight = transform(
             old_rotation * glam::Quat::from_rotation_x(0.5_f32.to_radians()),
             glam::Vec3::ZERO,
         );
-        assert!(standing_rebase_yaw(&old, &slight).unwrap().abs() < 1e-2);
+        assert!(
+            steamvr_bridge::standing_rebase_yaw(&old, &slight)
+                .unwrap()
+                .abs()
+                < 1e-2
+        );
         let mut broken = old;
         broken[0] = f32::NAN;
-        assert_eq!(standing_rebase_yaw(&old, &broken), None);
-        assert_eq!(standing_rebase_yaw(&broken, &old), None);
+        assert_eq!(steamvr_bridge::standing_rebase_yaw(&old, &broken), None);
+        assert_eq!(steamvr_bridge::standing_rebase_yaw(&broken, &old), None);
     }
 
     #[test]
@@ -4647,11 +4998,69 @@ mod tracking_space_tests {
         let a = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
         let mut b = a;
         b[3] = 0.005;
-        assert!(!standing_space_changed(&a, &b));
+        assert!(!steamvr_bridge::standing_space_changed(&a, &b));
         b[3] = 0.02;
-        assert!(standing_space_changed(&a, &b));
+        assert!(steamvr_bridge::standing_space_changed(&a, &b));
         b = a;
         b[2] = 0.02;
-        assert!(standing_space_changed(&a, &b));
+        assert!(steamvr_bridge::standing_space_changed(&a, &b));
+    }
+
+    #[test]
+    fn stationary_yaw_hold_defaults_off_and_reaches_tracking_config() {
+        let defaults = EstimatorSettings::default();
+        assert!(!defaults.stationary_yaw_hold);
+        let base = config_with_estimator(&TrackingConfig::default(), &defaults).unwrap();
+        assert!(!base.enable_stationary_yaw_hold);
+        let enabled = EstimatorSettings {
+            stationary_yaw_hold: true,
+            ..defaults
+        };
+        let cfg = config_with_estimator(&TrackingConfig::default(), &enabled).unwrap();
+        assert!(cfg.enable_stationary_yaw_hold);
+        let round_trip: EstimatorSettings =
+            serde_json::from_str(&serde_json::to_string(&enabled).unwrap()).unwrap();
+        assert!(round_trip.stationary_yaw_hold);
+    }
+
+    #[test]
+    fn rejected_profile_load_is_atomic_and_never_leaks_partial_settings() {
+        let mut profile = TrackingCore::new(TrackingConfig::default())
+            .unwrap()
+            .export_profile();
+        // Duplicate sensor assigned to two roles causes `restore_profile` to fail.
+        profile.assignments = vec![
+            RoleAssignment {
+                sensor_id: "dup/0".into(),
+                role: Role::Chest,
+            },
+            RoleAssignment {
+                sensor_id: "dup/0".into(),
+                role: Role::Hip,
+            },
+        ];
+        let payload = serde_json::to_vec(&Settings {
+            profile,
+            correction: true,
+            gesture: true,
+            audio_mode: AudioMode::Silent,
+            tap_gestures: TapConfig::default(),
+            desktop_motion: false,
+            estimator: EstimatorSettings {
+                stationary_yaw_hold: true,
+                ..EstimatorSettings::default()
+            },
+            calibration_method: CalibrationMethod::SkiPose,
+            output_mode: OutputMode::Osc,
+            auto_eye_height: false,
+        })
+        .unwrap();
+        assert!(load_saved_settings(&payload).is_err());
+    }
+
+    #[test]
+    fn steamvr_role_assignment_flag_selects_all_roles_when_elbows_requested() {
+        assert_eq!(steamvr_role_assignment_flag(false), "--assign-core-roles");
+        assert_eq!(steamvr_role_assignment_flag(true), "--assign-all-roles");
     }
 }

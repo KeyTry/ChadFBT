@@ -56,6 +56,28 @@ static bool steamvr_running() {
 }
 static std::atomic<bool> running{true};
 BOOL WINAPI signal_handler(DWORD) {running=false;return TRUE;}
+// Reject generic trackers and ChadFBT's own devices so an elbow tracker can
+// never close a feedback loop by being read back as a hand controller anchor.
+static bool is_chadfbt_device(vr::IVRSystem* sys,uint32_t index) {
+ char system_name[128]{};
+ vr::ETrackedPropertyError err=vr::TrackedProp_Success;
+ sys->GetStringTrackedDeviceProperty(index,vr::Prop_TrackingSystemName_String,system_name,sizeof(system_name),&err);
+ return err==vr::TrackedProp_Success && std::strcmp(system_name,"chadfbt")==0;
+}
+static uint32_t find_hand_anchor(vr::IVRSystem* sys,vr::ETrackedControllerRole role) {
+ const uint32_t index=sys->GetTrackedDeviceIndexForControllerRole(role);
+ if(index>=vr::k_unMaxTrackedDeviceCount) return vr::k_unTrackedDeviceIndexInvalid;
+ if(sys->GetTrackedDeviceClass(index)!=vr::TrackedDeviceClass_Controller) return vr::k_unTrackedDeviceIndexInvalid;
+ if(is_chadfbt_device(sys,index)) return vr::k_unTrackedDeviceIndexInvalid;
+ return index;
+}
+static void flatten_matrix(const vr::HmdMatrix34_t& src,float out[12]) {
+ for(int i=0;i<3;++i) for(int j=0;j<4;++j) out[i*4+j]=src.m[i][j];
+}
+static void set_identity_3x4(float out[12]) {
+ static constexpr float identity[12]={1,0,0,0, 0,1,0,0, 0,0,1,0};
+ std::memcpy(out,identity,sizeof(identity));
+}
 // Use only known, constant serials in the JSON, so no runtime strings require escaping.
 // Serial suffixes identify driver slots; SteamVR user-assigned roles are separate.
 static int inspect(vr::IVRSystem* sys) {
@@ -63,11 +85,28 @@ static int inspect(vr::IVRSystem* sys) {
  vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
  sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding,0,poses,vr::k_unMaxTrackedDeviceCount);
  const auto& hmd=poses[vr::k_unTrackedDeviceIndex_Hmd];
- float hmd_matrix[12];for(int i=0;i<3;++i)for(int j=0;j<4;++j)hmd_matrix[i*4+j]=hmd.mDeviceToAbsoluteTracking.m[i][j];
- const bool hmd_valid=hmd.bDeviceIsConnected && hmd.bPoseIsValid && rigid(hmd_matrix);
- std::printf("{\"space\":\"standing\",\"hmd\":{\"connected\":%s,\"pose_valid\":%s,\"height_m\":",hmd.bDeviceIsConnected?"true":"false",hmd_valid?"true":"false");
+ float hmd_matrix[12]; flatten_matrix(hmd.mDeviceToAbsoluteTracking,hmd_matrix);
+ const bool hmd_valid=hmd.bDeviceIsConnected && hmd.bPoseIsValid && hmd.eTrackingResult==vr::TrackingResult_Running_OK && rigid(hmd_matrix);
+ std::printf("{\"space\":\"standing\",\"hmd\":{\"connected\":%s,\"pose_valid\":%s,\"tracking_result\":%d,\"height_m\":",
+     hmd.bDeviceIsConnected?"true":"false",hmd_valid?"true":"false",static_cast<int>(hmd.eTrackingResult));
  if(hmd_valid)std::printf("%.9g",static_cast<double>(hmd_matrix[7]));else std::printf("null");
- std::printf("},\"trackers\":[");
+ std::printf("}");
+ auto print_hand=[&](const char* name,vr::ETrackedControllerRole role) {
+  const uint32_t index=find_hand_anchor(sys,role);
+  std::printf(",\"%s\":{\"present\":%s",name,index<vr::k_unMaxTrackedDeviceCount?"true":"false");
+  if(index<vr::k_unMaxTrackedDeviceCount){
+   const auto& pose=poses[index]; float mat[12]; flatten_matrix(pose.mDeviceToAbsoluteTracking,mat);
+   const bool valid=pose.bDeviceIsConnected && pose.bPoseIsValid && pose.eTrackingResult==vr::TrackingResult_Running_OK && rigid(mat);
+   std::printf(",\"index\":%u,\"connected\":%s,\"pose_valid\":%s,\"tracking_result\":%d,\"position_m\":",
+       index,pose.bDeviceIsConnected?"true":"false",valid?"true":"false",static_cast<int>(pose.eTrackingResult));
+   if(valid)std::printf("[%.9g,%.9g,%.9g]",static_cast<double>(mat[3]),static_cast<double>(mat[7]),static_cast<double>(mat[11]));
+   else std::printf("null");
+  }
+  std::printf("}");
+ };
+ print_hand("left_hand",vr::TrackedControllerRole_LeftHand);
+ print_hand("right_hand",vr::TrackedControllerRole_RightHand);
+ std::printf(",\"trackers\":[");
  for(int slot=0;slot<8;++slot){
   char expected[64];std::snprintf(expected,sizeof(expected),"chadfbt_%s",slots[slot]);
   uint32_t index=vr::k_unTrackedDeviceIndexInvalid;
@@ -79,8 +118,8 @@ static int inspect(vr::IVRSystem* sys) {
   if(slot)std::printf(",");
   std::printf("{\"slot\":\"%s\",\"serial\":\"%s\",\"present\":%s",slots[slot],expected,index<vr::k_unMaxTrackedDeviceCount?"true":"false");
   if(index<vr::k_unMaxTrackedDeviceCount){
-   const auto& pose=poses[index];float mat[12];for(int i=0;i<3;++i)for(int j=0;j<4;++j)mat[i*4+j]=pose.mDeviceToAbsoluteTracking.m[i][j];
-   const bool valid=pose.bDeviceIsConnected && pose.bPoseIsValid && rigid(mat);
+   const auto& pose=poses[index];float mat[12];flatten_matrix(pose.mDeviceToAbsoluteTracking,mat);
+   const bool valid=pose.bDeviceIsConnected && pose.bPoseIsValid && pose.eTrackingResult==vr::TrackingResult_Running_OK && rigid(mat);
    std::printf(",\"index\":%u,\"connected\":%s,\"pose_valid\":%s,\"tracking_result\":%d,\"position_m\":",index,pose.bDeviceIsConnected?"true":"false",valid?"true":"false",static_cast<int>(pose.eTrackingResult));
    if(valid)std::printf("[%.9g,%.9g,%.9g]",static_cast<double>(mat[3]),static_cast<double>(mat[7]),static_cast<double>(mat[11]));else std::printf("null");
   }
@@ -88,11 +127,12 @@ static int inspect(vr::IVRSystem* sys) {
  }
  std::printf("]}\n");return 0;
 }
-static int assign_core_roles(vr::IVRSettings& settings) {
- const auto results=chadfbt::assign_core_tracker_roles(settings);
- unsigned verified=0;
+template<std::size_t N>
+static int assign_roles(vr::IVRSettings& settings,const std::array<chadfbt::TrackerRoleAssignment,N>& roles,const char* label) {
+ const auto results=chadfbt::assign_tracker_roles(settings,roles);
+ std::size_t verified=0;
  for(std::size_t i=0;i<results.size();++i){
-  const auto& request=chadfbt::core_tracker_roles[i];const auto& result=results[i];
+  const auto& request=roles[i];const auto& result=results[i];
   if(result.verified(request)){
    ++verified;std::printf("Verified %s = %s\n",request.key,request.role);
   }else{
@@ -101,41 +141,106 @@ static int assign_core_roles(vr::IVRSettings& settings) {
        settings.GetSettingsErrorNameFromEnum(result.read_error),static_cast<int>(result.read_error),result.read_value);
   }
  }
- std::printf("Verified %u of 6 requested ChadFBT core tracker roles.\n",verified);
- if(verified!=6)std::fprintf(stderr,"Role writes are independent; successful writes remain applied. Review the failures before retrying.\n");
- return verified==6?0:1;
+ std::printf("Verified %zu of %zu requested ChadFBT %s tracker roles.\n",verified,results.size(),label);
+ if(verified!=results.size())std::fprintf(stderr,"Role writes are independent; successful writes remain applied. Review the failures before retrying.\n");
+ return verified==results.size()?0:1;
 }
-int main(int argc,char** argv){ const bool inspect_only=argc==2 && std::strcmp(argv[1],"--inspect")==0; const bool assign_roles=argc==2 && std::strcmp(argv[1],"--assign-core-roles")==0; if(argc>1 && !inspect_only && !assign_roles){std::fprintf(stderr,"Usage: chadfbt-anchors.exe [--inspect | --assign-core-roles]\n");return 2;} SetConsoleCtrlHandler(signal_handler,TRUE); if(!steamvr_running()){std::fprintf(stderr,"SteamVR is not running; start SteamVR before the anchor helper.\n");return 1;} HMODULE dll=LoadLibraryW(L"openvr_api.dll"); if(!dll){std::fprintf(stderr,"openvr_api.dll not found next to helper\n");return 1;}
+int main(int argc,char** argv){
+ const bool inspect_only=argc==2 && std::strcmp(argv[1],"--inspect")==0;
+ const bool assign_core=argc==2 && std::strcmp(argv[1],"--assign-core-roles")==0;
+ const bool assign_all=argc==2 && std::strcmp(argv[1],"--assign-all-roles")==0;
+ if(argc>1 && !inspect_only && !assign_core && !assign_all){
+  std::fprintf(stderr,"Usage: chadfbt-anchors.exe [--inspect | --assign-core-roles | --assign-all-roles]\n");
+  return 2;
+ }
+ SetConsoleCtrlHandler(signal_handler,TRUE);
+ if(!steamvr_running()){std::fprintf(stderr,"SteamVR is not running; start SteamVR before the anchor helper.\n");return 1;}
+ HMODULE dll=LoadLibraryExW(L"openvr_api.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+ if(!dll) dll=LoadLibraryW(L"openvr_api.dll");
+ if(!dll){std::fprintf(stderr,"openvr_api.dll not found next to helper\n");return 1;}
  using InitFn=uint32_t(__cdecl*)(vr::EVRInitError*,vr::EVRApplicationType,const char*); using GetFn=void*(__cdecl*)(const char*,vr::EVRInitError*); using ShutdownFn=void(__cdecl*)();
- auto init=(InitFn)GetProcAddress(dll,"VR_InitInternal2");auto get=(GetFn)GetProcAddress(dll,"VR_GetGenericInterface");auto shutdown=(ShutdownFn)GetProcAddress(dll,"VR_ShutdownInternal"); if(!init||!get||!shutdown){std::fprintf(stderr,"Invalid OpenVR runtime library\n");return 1;}
- vr::EVRInitError error=vr::VRInitError_None;init(&error,vr::VRApplication_Background,nullptr);if(error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR initialization failed: %d\n",error);return 1;}
- auto sys=(vr::IVRSystem*)get(vr::IVRSystem_Version,&error);if(!sys||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR system unavailable: %d\n",error);shutdown();return 1;}
+ auto init=(InitFn)GetProcAddress(dll,"VR_InitInternal2");auto get=(GetFn)GetProcAddress(dll,"VR_GetGenericInterface");auto shutdown=(ShutdownFn)GetProcAddress(dll,"VR_ShutdownInternal");
+ if(!init||!get||!shutdown){std::fprintf(stderr,"Invalid OpenVR runtime library\n");FreeLibrary(dll);return 1;}
+ vr::EVRInitError error=vr::VRInitError_None;init(&error,vr::VRApplication_Background,nullptr);
+ if(error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR initialization failed: %d\n",error);FreeLibrary(dll);return 1;}
+ auto sys=(vr::IVRSystem*)get(vr::IVRSystem_Version,&error);
+ if(!sys||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR system unavailable: %d\n",error);shutdown();FreeLibrary(dll);return 1;}
  if(inspect_only){int result=inspect(sys);shutdown();FreeLibrary(dll);return result;}
- if(assign_roles){
+ if(assign_core || assign_all){
   auto settings=(vr::IVRSettings*)get(vr::IVRSettings_Version,&error);
   if(!settings||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR settings unavailable: %d\n",error);shutdown();FreeLibrary(dll);return 1;}
-  int result=assign_core_roles(*settings);shutdown();FreeLibrary(dll);return result;
+  int result=assign_all ? assign_roles(*settings,chadfbt::all_tracker_roles,"all") : assign_roles(*settings,chadfbt::core_tracker_roles,"core");
+  shutdown();FreeLibrary(dll);return result;
  }
- WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w)){shutdown();return 1;} SOCKET s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s==INVALID_SOCKET){WSACleanup();shutdown();return 1;}
+ WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w)){shutdown();FreeLibrary(dll);return 1;}
+ SOCKET s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);if(s==INVALID_SOCKET){WSACleanup();shutdown();FreeLibrary(dll);return 1;}
  sockaddr_in dest{};dest.sin_family=AF_INET;dest.sin_addr.s_addr=htonl(INADDR_LOOPBACK);dest.sin_port=htons(39571); uint64_t session=(GetTickCount64()<<16)^GetCurrentProcessId();if(!session)session=1;uint64_t sequence=0;
  Pacer pacer; if(!pacer.high_resolution())std::fprintf(stderr,"High-resolution timer unavailable; using 1 ms timer period.\n");
  auto next_send=std::chrono::steady_clock::now();
- while(running){vr::VREvent_t event{};while(sys->PollNextEvent(&event,sizeof(event))){if(event.eventType==vr::VREvent_Quit){sys->AcknowledgeQuit_Exiting();running=false;break;}}if(!running)break;AnchorFrame frame{};memcpy(frame.header.magic,"CFBA",4);frame.header.version=kWireVersion;frame.header.flags=0;frame.header.session=session;frame.header.sequence=++sequence;
- auto standing_from_raw=sys->GetRawZeroPoseToStandingAbsoluteTrackingPose();float* m=frame.header.raw_from_standing;
- float original[12];for(int i=0;i<3;++i)for(int j=0;j<4;++j)original[i*4+j]=standing_from_raw.m[i][j]; invert_rigid(original,m);
- vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding,0,poses,vr::k_unMaxTrackedDeviceCount);
- uint32_t indices[]={vr::k_unTrackedDeviceIndex_Hmd,sys->GetTrackedDeviceIndexForControllerRole(vr::TrackedControllerRole_LeftHand),sys->GetTrackedDeviceIndexForControllerRole(vr::TrackedControllerRole_RightHand)};
- for(int i=0;i<3;++i){auto& out=frame.poses[i];out.q[0]=1;auto index=indices[i];if(index>=vr::k_unMaxTrackedDeviceCount||!poses[index].bPoseIsValid||!poses[index].bDeviceIsConnected||!rigid(m))continue;
- auto& mat=poses[index].mDeviceToAbsoluteTracking;float flat[12];for(int row=0;row<3;++row)for(int col=0;col<4;++col)flat[row*4+col]=mat.m[row][col]; if(!rigid(flat))continue;
- for(int row=0;row<3;++row)out.p[row]=flat[row*4+3];double q[4];quat_from_matrix(flat,q);for(int j=0;j<4;++j)out.q[j]=(float)q[j];
- // Standing-space velocities from the same TrackedDevicePose_t (vAngularVelocity frame: see PROTOCOL.md).
- copy_velocity(poses[index].vVelocity,kMaxLinearSpeed,out.v);copy_velocity(poses[index].vAngularVelocity,kMaxAngularSpeed,out.w);
- out.valid=valid_pose(out)?1:0; if(!out.valid){out=WirePose{};out.q[0]=1;} }
- sendto(s,(const char*)&frame,sizeof(frame),0,(sockaddr*)&dest,sizeof(dest));
- // Fixed-rate schedule; after a stall, resynchronise instead of bursting.
- next_send+=anchor_period; const auto now=std::chrono::steady_clock::now();
- if(next_send<now-anchor_period)next_send=now; pacer.wait_until(next_send); }
- closesocket(s);WSACleanup();shutdown();FreeLibrary(dll);return 0; }
+ while(running){
+  vr::VREvent_t event{};
+  while(sys->PollNextEvent(&event,sizeof(event))){if(event.eventType==vr::VREvent_Quit){sys->AcknowledgeQuit_Exiting();running=false;break;}}
+  if(!running)break;
+  // Re-read raw->standing after poses to avoid torn frames across a recenter.
+  float original[12]{};
+  vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount]{};
+  bool consistent=false;
+  bool transform_rigid=false;
+  for(int attempt=0;attempt<2;++attempt){
+   flatten_matrix(sys->GetRawZeroPoseToStandingAbsoluteTrackingPose(),original);
+   sys->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding,0,poses,vr::k_unMaxTrackedDeviceCount);
+   float after[12]{};
+   flatten_matrix(sys->GetRawZeroPoseToStandingAbsoluteTrackingPose(),after);
+   if(!rigid(original) || !rigid(after)){
+    transform_rigid=false;
+    consistent=true;
+    break;
+   }
+   bool match=true;
+   for(int i=0;i<12;++i) if(std::fabs(original[i]-after[i])>1e-5f){match=false;break;}
+   if(match){
+    transform_rigid=true;
+    consistent=true;
+    break;
+   }
+  }
+  if(consistent){
+   AnchorFrame frame{};memcpy(frame.header.magic,"CFBA",4);frame.header.version=kWireVersion;frame.header.flags=0;frame.header.session=session;frame.header.sequence=++sequence;
+   for(int i=0;i<3;++i) frame.poses[i].q[0]=1;
+   float* m=frame.header.raw_from_standing;
+   if(transform_rigid){
+    invert_rigid(original,m);
+    if(!rigid(m)) transform_rigid=false;
+   }
+   if(!transform_rigid){
+    // Emit a valid identity-transform heartbeat with all poses invalid so the bridge does not drop frames.
+    set_identity_3x4(m);
+   } else {
+    uint32_t indices[]={vr::k_unTrackedDeviceIndex_Hmd,find_hand_anchor(sys,vr::TrackedControllerRole_LeftHand),find_hand_anchor(sys,vr::TrackedControllerRole_RightHand)};
+    for(int i=0;i<3;++i){
+     auto& out=frame.poses[i];
+     const auto index=indices[i];
+     if(index>=vr::k_unMaxTrackedDeviceCount||!poses[index].bPoseIsValid||!poses[index].bDeviceIsConnected||poses[index].eTrackingResult!=vr::TrackingResult_Running_OK)continue;
+     float flat[12]; flatten_matrix(poses[index].mDeviceToAbsoluteTracking,flat);
+     if(!rigid(flat))continue;
+     for(int row=0;row<3;++row)out.p[row]=flat[row*4+3];
+     double q[4]; quat_from_matrix(flat,q);
+     const double qnorm=std::sqrt(q[0]*q[0]+q[1]*q[1]+q[2]*q[2]+q[3]*q[3]);
+     if(!std::isfinite(qnorm)||qnorm<1e-12){out=WirePose{};out.q[0]=1;continue;}
+     for(int j=0;j<4;++j)out.q[j]=static_cast<float>(q[j]/qnorm);
+     // Standing-space velocities from the same TrackedDevicePose_t (vAngularVelocity frame: see PROTOCOL.md).
+     copy_velocity(poses[index].vVelocity,kMaxLinearSpeed,out.v);copy_velocity(poses[index].vAngularVelocity,kMaxAngularSpeed,out.w);
+     out.valid=valid_pose(out)?1:0; if(!out.valid){out=WirePose{};out.q[0]=1;}
+    }
+   }
+   sendto(s,(const char*)&frame,sizeof(frame),0,(sockaddr*)&dest,sizeof(dest));
+  }
+  // Fixed-rate schedule; after a stall, resynchronise instead of bursting.
+  next_send+=anchor_period; const auto now=std::chrono::steady_clock::now();
+  if(next_send<now-anchor_period)next_send=now; pacer.wait_until(next_send);
+ }
+ closesocket(s);WSACleanup();shutdown();FreeLibrary(dll);return 0;
+}
 
 
 

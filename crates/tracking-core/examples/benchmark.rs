@@ -35,6 +35,8 @@ struct Case {
     /// Prediction, HMD extrapolation, auto rebase, stance heading filter and
     /// leg IK all enabled (the application's defaults).
     estimator: bool,
+    /// Optional foot + upper-arm heading correction and planted-foot anchor.
+    optional_heading: bool,
 }
 
 #[derive(Serialize)]
@@ -52,6 +54,7 @@ struct TimingCase {
     sensor_count: usize,
     experimental_correction_enabled: bool,
     estimator_layers_enabled: bool,
+    optional_heading_enabled: bool,
     combined_solve_time: Distribution,
     trials: Vec<Distribution>,
     valid_frames: usize,
@@ -116,18 +119,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if cfg!(debug_assertions) {
         eprintln!("WARNING: debug build; use --release for meaningful solver timing.");
     }
-    let case = |sensor_count, correction, estimator| Case {
+    let case = |sensor_count, correction, estimator, optional_heading| Case {
         sensor_count,
         correction,
         estimator,
+        optional_heading,
     };
     let cases = [
-        case(6, false, false),
-        case(6, true, false),
-        case(10, false, false),
-        case(10, true, false),
-        case(6, false, true),
-        case(10, false, true),
+        case(6, false, false, false),
+        case(6, true, false, false),
+        case(10, false, false, false),
+        case(10, true, false, false),
+        case(6, false, true, false),
+        case(10, false, true, false),
+        case(10, false, true, true),
     ];
     let mut all_samples: Vec<Vec<f64>> = cases
         .iter()
@@ -135,8 +140,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect();
     let mut trial_distributions: Vec<Vec<Distribution>> =
         cases.iter().map(|_| Vec::new()).collect();
-    let mut valid_frames = [0_usize; 6];
-    let mut checksums = [0.0_f64; 6];
+    let mut valid_frames = [0_usize; 7];
+    let mut checksums = [0.0_f64; 7];
 
     let timer_pair_overhead = measure_timer_overhead(10_000);
     for trial in 0..options.trials {
@@ -158,6 +163,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             sensor_count: case.sensor_count,
             experimental_correction_enabled: case.correction,
             estimator_layers_enabled: case.estimator,
+            optional_heading_enabled: case.optional_heading,
             combined_solve_time: distribution(&all_samples[index]),
             trials: std::mem::take(&mut trial_distributions[index]),
             valid_frames: valid_frames[index],
@@ -283,6 +289,7 @@ fn configured(
     sensor_count: usize,
     correction: bool,
     estimator: bool,
+    optional_heading: bool,
 ) -> Result<TrackingCore, Box<dyn Error>> {
     let mut config = TrackingConfig {
         enable_joint_yaw_correction: correction,
@@ -295,6 +302,12 @@ fn configured(
         e.enable_auto_rebase = true;
         e.enable_stance_heading = true;
         e.enable_leg_ik = true;
+    }
+    if optional_heading {
+        let o = &mut config.estimator.optional_heading;
+        o.enable_foot = true;
+        o.enable_foot_anchor = true;
+        o.enable_arm = true;
     }
     let mut core = TrackingCore::new(config)?;
     core.set_assignments(
@@ -413,7 +426,12 @@ fn injected_heading(time: f64) -> f32 {
 }
 
 fn run_timing(case: Case, options: &Options) -> Result<(Vec<f64>, usize, f64), Box<dyn Error>> {
-    let mut core = configured(case.sensor_count, case.correction, case.estimator)?;
+    let mut core = configured(
+        case.sensor_count,
+        case.correction,
+        case.estimator,
+        case.optional_heading,
+    )?;
     let mut samples = Vec::with_capacity(options.frames);
     let mut valid_frames = 0;
     let mut checksum = 0.0;
@@ -466,7 +484,7 @@ fn run_timing(case: Case, options: &Options) -> Result<(Vec<f64>, usize, f64), B
 }
 
 fn run_error(scenario: ErrorScenario, correction: bool) -> Result<ErrorMetrics, Box<dyn Error>> {
-    let mut core = configured(6, correction, false)?;
+    let mut core = configured(6, correction, false, false)?;
     let mut relative_squared = 0.0;
     let mut thigh_squared = 0.0;
     let mut calf_squared = 0.0;
@@ -639,16 +657,17 @@ fn print_report(report: &BenchmarkReport) {
         report.timer_pair_overhead.p50_us, report.timer_pair_overhead.p99_us
     );
     println!(
-        "sensors correction estimator    p50_us    p95_us    p99_us     max_us     valid/total"
+        "sensors correction estimator optional    p50_us    p95_us    p99_us     max_us     valid/total"
     );
     let on_off = |on: bool| if on { "on" } else { "off" };
     for case in &report.timings {
         let d = &case.combined_solve_time;
         println!(
-            "{:>7} {:>10} {:>9} {:>9.3} {:>9.3} {:>9.3} {:>10.3} {:>8}/{}",
+            "{:>7} {:>10} {:>9} {:>8} {:>9.3} {:>9.3} {:>9.3} {:>10.3} {:>8}/{}",
             case.sensor_count,
             on_off(case.experimental_correction_enabled),
             on_off(case.estimator_layers_enabled),
+            on_off(case.optional_heading_enabled),
             d.p50_us,
             d.p95_us,
             d.p99_us,

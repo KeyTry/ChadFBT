@@ -44,6 +44,43 @@ pub const SEGMENTS: usize = 6;
 const PROJECTION_BINS: usize = 36;
 const HISTORY_INTERVAL_SECS: f64 = 0.1;
 const HISTORY_CAPACITY: usize = 32;
+/// Longest stability window that fits inside the bounded angle history ring.
+const MAX_STABILITY_WINDOW_SECS: f64 = (HISTORY_CAPACITY - 1) as f64 * HISTORY_INTERVAL_SECS;
+
+/// Compile-time sin/cos table for the 36 fixed projection directions (`k * 5°`, `0..180°`).
+const BIN_COS_SIN: [(f64, f64); PROJECTION_BINS] = {
+    const fn sin_cos_taylor(angle: f64) -> (f64, f64) {
+        // Reduce to [-PI/2, PI/2] for fast, full-f64-precision Taylor convergence.
+        let (x, negate) = if angle > FRAC_PI_2 {
+            (angle - PI, true)
+        } else {
+            (angle, false)
+        };
+        let x2 = x * x;
+        let mut sin = x;
+        let mut term_s = x;
+        let mut cos = 1.0;
+        let mut term_c = 1.0;
+        let mut k = 1_u32;
+        while k <= 12 {
+            let n = (2 * k) as f64;
+            term_c = -term_c * x2 / ((n - 1.0) * n);
+            cos += term_c;
+            term_s = -term_s * x2 / (n * (n + 1.0));
+            sin += term_s;
+            k += 1;
+        }
+        if negate { (-cos, -sin) } else { (cos, sin) }
+    }
+    let mut table = [(1.0, 0.0); PROJECTION_BINS];
+    let step = PI / PROJECTION_BINS as f64;
+    let mut i = 0;
+    while i < PROJECTION_BINS {
+        table[i] = sin_cos_taylor(i as f64 * step);
+        i += 1;
+    }
+    table
+};
 /// Minimum paired frames before a knee check is reported.
 const MIN_KNEE_FRAMES: usize = 20;
 /// Minimum paired frames with a bent knee before the axis check is reported.
@@ -279,7 +316,11 @@ impl MotionCalibrationConfig {
             "max_repeatability_degrees",
         )?;
         check(angle(self.max_residual_degrees), "max_residual_degrees")?;
-        check(secs(self.stability_window_secs), "stability_window_secs")?;
+        check(
+            secs(self.stability_window_secs)
+                && self.stability_window_secs <= MAX_STABILITY_WINDOW_SECS,
+            "stability_window_secs",
+        )?;
         check(angle(self.max_stability_degrees), "max_stability_degrees")?;
         check(secs(self.max_gap_secs), "max_gap_secs")?;
         check(secs(self.max_sample_weight_secs), "max_sample_weight_secs")?;
@@ -618,6 +659,38 @@ impl LineFit {
     }
 }
 
+/// Precomputed moments and bin projections for one weighted `(x, z, w)` sample,
+/// shared across all accumulators fed by the same observation.
+#[derive(Clone, Copy, Debug)]
+struct LineSample {
+    wxx: f64,
+    wxz: f64,
+    wzz: f64,
+    wx: f64,
+    wz: f64,
+    w: f64,
+    abs_projection: [f64; PROJECTION_BINS],
+}
+
+impl LineSample {
+    fn new(x: f64, z: f64, w: f64) -> Self {
+        let mut abs_projection = [0.0; PROJECTION_BINS];
+        for i in 0..PROJECTION_BINS {
+            let (c, s) = BIN_COS_SIN[i];
+            abs_projection[i] = w * (x * c + z * s).abs();
+        }
+        Self {
+            wxx: w * x * x,
+            wxz: w * x * z,
+            wzz: w * z * z,
+            wx: w * x,
+            wz: w * z,
+            w,
+            abs_projection,
+        }
+    }
+}
+
 impl LineAccumulator {
     fn scale(&mut self, factor: f64) {
         self.sxx *= factor;
@@ -631,24 +704,26 @@ impl LineAccumulator {
         }
     }
 
-    fn add(&mut self, x: f64, z: f64, w: f64) {
-        self.sxx += w * x * x;
-        self.sxz += w * x * z;
-        self.szz += w * z * z;
-        self.mx += w * x;
-        self.mz += w * z;
-        self.weight += w;
-        let (step_sin, step_cos) = (PI / PROJECTION_BINS as f64).sin_cos();
-        let (mut c, mut s) = (1.0_f64, 0.0_f64);
-        for bin in &mut self.abs_projection {
-            *bin += w * (x * c + z * s).abs();
-            (c, s) = (c * step_cos - s * step_sin, s * step_cos + c * step_sin);
+    fn add_sample(&mut self, sample: &LineSample) {
+        self.sxx += sample.wxx;
+        self.sxz += sample.wxz;
+        self.szz += sample.wzz;
+        self.mx += sample.wx;
+        self.mz += sample.wz;
+        self.weight += sample.w;
+        for i in 0..PROJECTION_BINS {
+            self.abs_projection[i] += sample.abs_projection[i];
         }
     }
 
+    fn forget_and_add_sample(&mut self, sample: &LineSample, memory_secs: f64) {
+        self.scale((-sample.w / memory_secs).exp());
+        self.add_sample(sample);
+    }
+
     fn forget_and_add(&mut self, x: f64, z: f64, w: f64, memory_secs: f64) {
-        self.scale((-w / memory_secs).exp());
-        self.add(x, z, w);
+        let sample = LineSample::new(x, z, w);
+        self.forget_and_add_sample(&sample, memory_secs);
     }
 
     fn fit(&self) -> Option<LineFit> {
@@ -801,22 +876,24 @@ impl SegmentState {
             return false;
         }
         let (x, z) = (f64::from(tip.x), f64::from(tip.z));
+        let sample = LineSample::new(x, z, w);
         let memory = config.evidence_memory_secs;
         let factor = (-w / memory).exp();
         self.main.scale(factor);
-        self.main.add(x, z, w);
+        self.main.add_sample(&sample);
         let delta = if delta.w < 0.0 { -delta } else { delta };
         let twist = 2.0 * f64::from(delta.y).atan2(f64::from(delta.w));
         self.twist_squared = self.twist_squared * factor + w * twist * twist;
         self.tilt_squared = self.tilt_squared * factor + w * tilt * tilt;
         self.moment_weight = self.moment_weight * factor + w;
-        self.blocks[self.block_parity].forget_and_add(x, z, w, memory);
+        self.blocks[self.block_parity].scale(factor);
+        self.blocks[self.block_parity].add_sample(&sample);
         if !self.first_epoch_frozen {
-            self.first_epoch.add(x, z, w);
+            self.first_epoch.add_sample(&sample);
             self.first_epoch_frozen = self.first_epoch.weight >= config.turn_epoch_secs;
         }
         self.recent
-            .forget_and_add(x, z, w, config.turn_recent_memory_secs);
+            .forget_and_add_sample(&sample, config.turn_recent_memory_secs);
         true
     }
 }
@@ -2451,5 +2528,20 @@ fn blocker_summary(status: &MotionCalibrationStatus) -> String {
         "unknown".into()
     } else {
         parts.join("; ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn precomputed_bin_cos_sin_matches_libm() {
+        let step = PI / PROJECTION_BINS as f64;
+        for (i, &(c, s)) in BIN_COS_SIN.iter().enumerate() {
+            let (expected_s, expected_c) = (i as f64 * step).sin_cos();
+            assert!((c - expected_c).abs() < 1.0e-14, "bin {i} cos: {c} vs {expected_c}");
+            assert!((s - expected_s).abs() < 1.0e-14, "bin {i} sin: {s} vs {expected_s}");
+        }
     }
 }

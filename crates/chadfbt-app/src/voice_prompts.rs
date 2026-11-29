@@ -81,6 +81,46 @@ pub fn optional_tracker_restarted_text(role: Role, realigns: bool) -> String {
     }
 }
 
+/// App message when an optional tracker restarts before it was ever calibrated.
+pub fn optional_uncalibrated_restarted_text(role: Role) -> String {
+    let (_, _, label) = part_and_side(role);
+    let label = format!("{}{}", label[..1].to_uppercase(), &label[1..]);
+    format!(
+        "{label} tracker restarted. It was not calibrated yet; the rest of the calibration is kept."
+    )
+}
+
+/// Coalesced spoken prompt for one or more simultaneous optional tracker
+/// restarts. Each entry carries `(role, was_certified)`.
+pub fn optional_trackers_restarted(restarted: &[(Role, bool)], foot_realigns: bool) -> String {
+    match restarted {
+        [] => String::new(),
+        [(role, true)] => optional_tracker_restarted(*role, foot_realigns),
+        [(role, false)] => {
+            let (_, _, label) = part_and_side(*role);
+            format!("The {label} tracker restarted. Recalibrate by movement to add it.")
+        }
+        many => {
+            let names: Vec<&str> = many.iter().map(|(role, _)| part_and_side(*role).2).collect();
+            let all_realign = foot_realigns
+                && many
+                    .iter()
+                    .all(|(role, certified)| *certified && part_and_side(*role).0 == Part::Foot);
+            if all_realign {
+                format!(
+                    "The {} trackers restarted. They are re-aligning by themselves.",
+                    join_and(&names)
+                )
+            } else {
+                format!(
+                    "The {} trackers restarted. Recalibrate by movement to restore them.",
+                    join_and(&names)
+                )
+            }
+        }
+    }
+}
+
 /// Body part as far as wording is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
@@ -794,6 +834,22 @@ mod tests {
         assert!(
             optional_tracker_restarted_text(Role::LeftUpperArm, true)
                 .starts_with("Left upper arm tracker restarted.")
+        );
+        // Uncalibrated foot does not claim it is re-aligning by itself.
+        let uncal = optional_trackers_restarted(&[(Role::LeftFoot, false)], true);
+        assert!(!uncal.contains("re-aligning"), "{uncal}");
+        assert!(optional_uncalibrated_restarted_text(Role::LeftFoot).contains("not calibrated"));
+        // Multiple simultaneous restarts coalesce into one spoken prompt.
+        let both_feet =
+            optional_trackers_restarted(&[(Role::LeftFoot, true), (Role::RightFoot, true)], true);
+        assert!(both_feet.contains("left foot and right foot") && both_feet.contains("re-aligning"));
+        let mixed = optional_trackers_restarted(
+            &[(Role::LeftFoot, true), (Role::RightUpperArm, true)],
+            true,
+        );
+        assert!(
+            mixed.contains("left foot and right upper arm")
+                && mixed.contains("Recalibrate by movement")
         );
     }
 

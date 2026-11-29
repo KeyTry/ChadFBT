@@ -54,6 +54,10 @@ pub struct TrackerView {
     pub acceleration_age_seconds: Option<f32>,
     #[serde(default)]
     pub acceleration_packets: u64,
+    #[serde(default)]
+    pub rssi_dbm: Option<i8>,
+    #[serde(default)]
+    pub temperature_c: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -151,6 +155,10 @@ pub struct EstimatorSettings {
     /// Optional upper-arm IMUs: heading correction from the hand/controller
     /// anchor (`optional_heading.enable_arm`). Needs hand tracking.
     pub arm_heading: bool,
+    /// Stationary yaw-drift hold (ZARU) for core segments while both the live
+    /// headset and sensor are still (`TrackingConfig::enable_stationary_yaw_hold`).
+    /// Off by default; experimental, synthetic validation only.
+    pub stationary_yaw_hold: bool,
 }
 
 impl EstimatorSettings {
@@ -174,6 +182,7 @@ impl Default for EstimatorSettings {
             foot_heading: true,
             foot_anchor: true,
             arm_heading: true,
+            stationary_yaw_hold: false,
         }
     }
 }
@@ -356,6 +365,11 @@ pub enum Command {
     StopRecording,
     SaveProfile,
     ExportDiagnostics,
+    /// Run `chadfbt-anchors.exe --assign-core-roles` or `--assign-all-roles`
+    /// in the background to assign ChadFBT's SteamVR tracker roles.
+    AssignSteamVrRoles {
+        all_roles: bool,
+    },
     Shutdown,
 }
 

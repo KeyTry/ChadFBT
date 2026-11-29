@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -14,11 +15,23 @@
 static const char* names[] = {"hip","chest","left_foot","right_foot","left_knee","right_knee","left_elbow","right_elbow"};
 class Tracker final : public vr::ITrackedDeviceServerDriver {
  // Written by SteamVR's activation calls, read by the receive thread.
- std::atomic<uint32_t> id{vr::k_unTrackedDeviceIndexInvalid}; std::string serial;
+ std::atomic<uint32_t> id{vr::k_unTrackedDeviceIndexInvalid};
+ std::string serial;
+ mutable std::mutex pose_mutex;
+ vr::DriverPose_t last_pose{};
 public:
- explicit Tracker(const char* name):serial(std::string("chadfbt_")+name) {}
+ explicit Tracker(const char* name):serial(std::string("chadfbt_")+name) {
+  last_pose.qWorldFromDriverRotation.w=1;
+  last_pose.qDriverFromHeadRotation.w=1;
+  last_pose.qRotation.w=1;
+  last_pose.result=vr::TrackingResult_Uninitialized;
+ }
  const std::string& Serial() const {return serial;}
  uint32_t Id() const {return id.load(std::memory_order_acquire);}
+ void SetPose(const vr::DriverPose_t& pose) {
+  std::lock_guard<std::mutex> lock(pose_mutex);
+  last_pose=pose;
+ }
  vr::EVRInitError Activate(uint32_t object) override {
   auto p=vr::VRProperties(); auto c=p->TrackedDeviceToPropertyContainer(object);
   p->SetStringProperty(c,vr::Prop_TrackingSystemName_String,"chadfbt"); p->SetStringProperty(c,vr::Prop_ManufacturerName_String,"ChadFBT");
@@ -27,12 +40,17 @@ public:
   // controller_type must match driver/chadfbt/resources/input/chadfbt_tracker_profile.json.
   p->SetStringProperty(c,vr::Prop_ControllerType_String,"chadfbt_tracker");
   p->SetStringProperty(c,vr::Prop_InputProfilePath_String,"{chadfbt}/input/chadfbt_tracker_profile.json");
-  p->SetStringProperty(c,vr::Prop_RenderModelName_String,"{htc}/rendermodels/vr_tracker_vive_1_0");
+  p->SetStringProperty(c,vr::Prop_RenderModelName_String,"{htc}vr_tracker_vive_1_0");
+  p->SetInt32Property(c,vr::Prop_ControllerRoleHint_Int32,vr::TrackedControllerRole_OptOut);
+  p->SetBoolProperty(c,vr::Prop_WillDriftInYaw_Bool,true);
   id.store(object,std::memory_order_release); return vr::VRInitError_None; }
  void Deactivate() override {id.store(vr::k_unTrackedDeviceIndexInvalid,std::memory_order_release);}
  void EnterStandby() override {} void* GetComponent(const char*) override {return nullptr;}
  void DebugRequest(const char*,char* response,uint32_t size) override {if(size)response[0]=0;}
- vr::DriverPose_t GetPose() override { vr::DriverPose_t pose{}; pose.qWorldFromDriverRotation.w=1; pose.qDriverFromHeadRotation.w=1; pose.qRotation.w=1; pose.result=vr::TrackingResult_Uninitialized; return pose; }
+ vr::DriverPose_t GetPose() override {
+  std::lock_guard<std::mutex> lock(pose_mutex);
+  return last_pose;
+ }
 };
 
 class Provider final: public vr::IServerTrackedDeviceProvider {
@@ -59,7 +77,8 @@ class Provider final: public vr::IServerTrackedDeviceProvider {
    }
    return result;
   };
-  const auto submit=[](size_t,uint32_t device,const vr::DriverPose_t& pose) {
+  const auto submit=[this](size_t slot,uint32_t device,const vr::DriverPose_t& pose) {
+   if(slot<trackers.size() && trackers[slot]) trackers[slot]->SetPose(pose);
    vr::VRServerDriverHost()->TrackedDevicePoseUpdated(device,pose,sizeof(pose));
   };
   const auto request=[this](size_t slot) { registry.request(slot); };
@@ -68,8 +87,10 @@ class Provider final: public vr::IServerTrackedDeviceProvider {
    const int ready=WSAPoll(&fd,1,5);  // wake on data, otherwise check expiry every few ms
    if(stop.load(std::memory_order_acquire)) break;
    bool fresh=false;
-   if(ready==SOCKET_ERROR) { receiver.overflow_or_error(); std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
-   else fresh=receiver.poll(TargetReceiver::Clock::now(),read);
+   if(ready==SOCKET_ERROR || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+    receiver.overflow_or_error();
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+   } else fresh=receiver.poll(TargetReceiver::Clock::now(),read);
    std::array<uint32_t,8> devices{};
    for(size_t i=0;i<trackers.size();++i) devices[i]=trackers[i]->Id();
    publisher.publish(receiver,TargetReceiver::Clock::now(),fresh,devices,submit,request);
@@ -79,6 +100,8 @@ public:
  vr::EVRInitError Init(vr::IVRDriverContext* context) override {VR_INIT_SERVER_DRIVER_CONTEXT(context);
   WSADATA w{}; if(WSAStartup(MAKEWORD(2,2),&w)!=0) return vr::VRInitError_Driver_Failed; wsa=true;
   sock=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP); if(sock==INVALID_SOCKET){fail_cleanup();return vr::VRInitError_Driver_Failed;}
+  BOOL exclusive=1;
+  if(setsockopt(sock,SOL_SOCKET,SO_EXCLUSIVEADDRUSE,reinterpret_cast<const char*>(&exclusive),sizeof(exclusive))==SOCKET_ERROR){vr::VRDriverLog()->Log("ChadFBT: cannot set SO_EXCLUSIVEADDRUSE on 127.0.0.1:39570");fail_cleanup();return vr::VRInitError_Driver_Failed;}
   sockaddr_in addr{};addr.sin_family=AF_INET;addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);addr.sin_port=htons(39570);
   if(bind(sock,(sockaddr*)&addr,sizeof(addr))==SOCKET_ERROR){vr::VRDriverLog()->Log("ChadFBT: cannot bind 127.0.0.1:39570");fail_cleanup();return vr::VRInitError_Driver_Failed;}
   u_long nonblocking=1; if(ioctlsocket(sock,FIONBIO,&nonblocking)==SOCKET_ERROR){vr::VRDriverLog()->Log("ChadFBT: cannot make socket nonblocking");fail_cleanup();return vr::VRInitError_Driver_Failed;}
@@ -90,8 +113,8 @@ public:
   return vr::VRInitError_None; }
  void Cleanup() override {
   stop.store(true,std::memory_order_release);
-  if(sock!=INVALID_SOCKET){closesocket(sock);sock=INVALID_SOCKET;}
   if(receiver_thread.joinable()) receiver_thread.join();
+  if(sock!=INVALID_SOCKET){closesocket(sock);sock=INVALID_SOCKET;}
   if(wsa){WSACleanup();wsa=false;}
   for(auto& t:trackers)t.reset();
   VR_CLEANUP_SERVER_DRIVER_CONTEXT();}

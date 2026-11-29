@@ -347,6 +347,9 @@ impl RelativeHeadingEstimator {
     }
 
     pub fn observe(&mut self, now: f64, sample: HeadingPairSample) -> HeadingShadowReport {
+        if !now.is_finite() || now < 0.0 {
+            return self.reject(now, "invalid evaluation timestamp".into(), false);
+        }
         if self.last_observed_at.is_some_and(|previous| now < previous) {
             return self.reject(
                 now,
@@ -354,9 +357,7 @@ impl RelativeHeadingEstimator {
                 false,
             );
         }
-        if now.is_finite() && now >= 0.0 {
-            self.last_observed_at = Some(now);
-        }
+        self.last_observed_at = Some(now);
         let epoch = (sample.calibration_epoch, sample.continuity_epoch);
         if self.epoch != Some(epoch) {
             if self.epoch.is_some() {

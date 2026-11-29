@@ -91,6 +91,8 @@ struct ChadApp {
     /// Foot planting being dragged; committed on release likewise.
     foot_plant_stickiness: f32,
     foot_plant_stickiness_dirty: bool,
+    /// Snapshot captured once in `logic()` and reused in `ui()` for the same frame.
+    frame_snapshot: Option<Snapshot>,
 }
 
 impl ChadApp {
@@ -168,6 +170,7 @@ impl ChadApp {
             foot_lock_tolerance_dirty: false,
             foot_plant_stickiness,
             foot_plant_stickiness_dirty: false,
+            frame_snapshot: None,
         }
     }
 
@@ -958,7 +961,23 @@ impl ChadApp {
                         dot(ui, if connected(tracker) { TEAL } else { AMBER });
                         ui.label(RichText::new(&tracker.label).strong());
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            small(ui, &format!("{:.0} RX Hz", tracker.hz));
+                            let mut metrics = format!("{:.0} RX Hz", tracker.hz);
+                            if let Some(rssi) = tracker.rssi_dbm {
+                                metrics.push_str(&format!(" · {rssi} dBm"));
+                            }
+                            let mut tooltip = format!("Receive rate: {:.0} Hz", tracker.hz);
+                            if let Some(rssi) = tracker.rssi_dbm {
+                                tooltip.push_str(&format!("\nWi-Fi signal: {rssi} dBm"));
+                            }
+                            if let Some(temp) = tracker.temperature_c.filter(|t| t.is_finite()) {
+                                tooltip.push_str(&format!("\nIMU temperature: {temp:.1} °C"));
+                            }
+                            if let Some(level) = tracker.battery {
+                                let pct = if level <= 1. { level * 100. } else { level };
+                                tooltip.push_str(&format!("\nBattery: {:.0}%", pct.clamp(0., 100.)));
+                            }
+                            ui.label(RichText::new(metrics).small().color(MUTED))
+                                .on_hover_text(tooltip);
                         });
                     });
                     assignment_orientation_status(ui, tracker);
@@ -1058,6 +1077,12 @@ impl ChadApp {
                     if let Some(level) = tracker.battery {
                         let pct = if level <= 1. { level * 100. } else { level };
                         small(ui, &format!("Battery: {:.0}%", pct.clamp(0., 100.)));
+                    }
+                    if let Some(rssi) = tracker.rssi_dbm {
+                        small(ui, &format!("Wi-Fi signal: {rssi} dBm"));
+                    }
+                    if let Some(temp) = tracker.temperature_c.filter(|t| t.is_finite()) {
+                        small(ui, &format!("IMU temperature: {temp:.1} °C"));
                     }
                     small(
                         ui,
@@ -1270,6 +1295,27 @@ impl ChadApp {
                 if s.recording.is_some() {
                     if ui.button(RichText::new("Stop recording").color(AMBER)).clicked(){self.handle.send(Command::StopRecording);}
                 } else if ui.button("Record session").on_hover_text("Save local measurements for reproducible validation.").clicked(){self.handle.send(Command::StartRecording);}
+                let (_, has_elbows) = optional_assigned(s);
+                let (role_btn, role_help) = if has_elbows {
+                    (
+                        "Assign SteamVR roles (all 8, incl. elbows)",
+                        "Runs chadfbt-anchors.exe --assign-all-roles while SteamVR is running to assign Waist, Chest, Feet, Knees, and Elbows.",
+                    )
+                } else {
+                    (
+                        "Assign SteamVR core roles (6 trackers)",
+                        "Runs chadfbt-anchors.exe --assign-core-roles while SteamVR is running to assign Waist, Chest, Feet, and Knees (preserving elbow slots).",
+                    )
+                };
+                if ui
+                    .add_enabled(s.steamvr_connected && !calibration_active(s), egui::Button::new(role_btn))
+                    .on_hover_text(role_help)
+                    .clicked()
+                {
+                    self.handle.send(Command::AssignSteamVrRoles {
+                        all_roles: has_elbows,
+                    });
+                }
             });
             if s.gesture_enabled{small(ui,"Double tap: heading recovery (stand neutral and still, head and torso facing together). Triple tap: calibrate by movement, or cancel a running calibration.");}
             if s.gesture_enabled && !s.gesture_status.is_empty(){small(ui,&format!("Last gesture: {}",s.gesture_status));}
@@ -1315,6 +1361,8 @@ impl ChadApp {
                             .on_hover_text("When the headset jumps (a SteamVR recenter or tracking jump), treats it as a turn of the play space and carries calibration over instead of leaving the body rotated. A genuine fast movement misread as a jump could rotate the body; the carry-over count in Health shows when it acted.");
                         ui.checkbox(&mut next.angular_velocity_output, "Send angular velocity to SteamVR")
                             .on_hover_text("Lets SteamVR extrapolate tracker rotation between updates. Off by default: the reference frame SteamVR expects for this field is unverified, so a wrong frame would make trackers spin or wobble during motion. With a Prediction lead above 0 ms the rotation is already led, so use one or the other.");
+                        ui.checkbox(&mut next.stationary_yaw_hold, "Stationary yaw-drift hold (experimental)")
+                            .on_hover_text("Holds core tracker headings while both the live headset and the tracker are still (zero-angular-rate update). Off by default; experimental, synthetic validation only. Trade-off: a very slow turn or pivot in place can be mistaken for gyro drift and held back until motion exceeds the stillness threshold.");
                     });
                     optional_heading_controls(ui, s, &mut next);
                     ui.horizontal(|ui| {
@@ -1508,6 +1556,9 @@ impl ChadApp {
 impl eframe::App for ChadApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let state = self.handle.snapshot();
+        if !self.height_dirty && state.height_m.is_finite() && state.height_m > 0.5 {
+            self.height = state.height_m;
+        }
         if state.calibration_request.phase == CalibrationRequestPhase::Captured {
             match state.calibration_request_kind {
                 CalibrationRequestKind::StandingHeight
@@ -1534,12 +1585,12 @@ impl eframe::App for ChadApp {
         if let Some(session) = &mut self.identification_session
             && session.outcome().is_none()
         {
-            let snapshot = self.handle.snapshot();
             session.observe(
                 self.identification_clock.elapsed().as_secs_f64(),
-                &identification_observations(&snapshot),
+                &identification_observations(&state),
             );
         }
+        self.frame_snapshot = Some(state);
         if crate::single_instance::take_show_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1573,7 +1624,10 @@ impl eframe::App for ChadApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let snapshot = self.handle.snapshot();
+        let snapshot = self
+            .frame_snapshot
+            .take()
+            .unwrap_or_else(|| self.handle.snapshot());
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(20))
             .show(ui, |ui| {
@@ -1920,6 +1974,7 @@ fn optional_heading_status_text(key: &str) -> std::borrow::Cow<'_, str> {
         "hand_at_rest_not_trusted" => "hand at rest: not used",
         "hand_out_of_reach" => "hand out of reach: ignored",
         "large_residual_hand_or_mounting_ambiguous" => "elbow far from the hand",
+        "reacquiring_large_residual" => "re-aligning toward the hand",
         "within_deadband" => "agrees with the hand",
         "poor_geometry" => "arm pose says nothing about heading",
         "experimental_hand_correction" => "slowly turning toward the hand",
@@ -2289,7 +2344,8 @@ fn draw_raw_sensor_axes(ui: &mut egui::Ui, tracker: &TrackerView) {
         distance: 2.4,
         target: Vec3::ZERO,
     };
-    draw_axes(&p, &camera, &rect, Vec3::ZERO, tracker.orientation, 0.65);
+    let view = camera.view(&rect);
+    draw_axes(&p, &view, Vec3::ZERO, tracker.orientation, 0.65);
     p.text(
         rect.right_bottom() - egui::vec2(10., 8.),
         egui::Align2::RIGHT_BOTTOM,
@@ -2864,6 +2920,33 @@ impl Default for Camera {
         }
     }
 }
+#[derive(Clone, Copy)]
+struct CameraView {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    center: egui::Pos2,
+    focal: f32,
+}
+
+impl CameraView {
+    fn project(&self, point: Vec3) -> Option<egui::Pos2> {
+        let delta = point - self.eye;
+        let depth = delta.dot(self.forward);
+        if !depth.is_finite() || depth < 0.1 {
+            return None;
+        }
+        Some(
+            self.center
+                + egui::vec2(
+                    delta.dot(self.right) * self.focal / depth,
+                    -delta.dot(self.up) * self.focal / depth,
+                ),
+        )
+    }
+}
+
 impl Camera {
     fn basis(&self) -> (Vec3, Vec3, Vec3, Vec3) {
         let eye = self.target
@@ -2877,21 +2960,18 @@ impl Camera {
         let up = right.cross(forward);
         (eye, forward, right, up)
     }
-    fn project(&self, point: Vec3, rect: &egui::Rect) -> Option<egui::Pos2> {
+    /// Precomputes the camera basis and viewport projection constants once per
+    /// frame instead of per projected vertex.
+    fn view(&self, rect: &egui::Rect) -> CameraView {
         let (eye, forward, right, up) = self.basis();
-        let delta = point - eye;
-        let depth = delta.dot(forward);
-        if !depth.is_finite() || depth < 0.1 {
-            return None;
+        CameraView {
+            eye,
+            forward,
+            right,
+            up,
+            center: rect.center(),
+            focal: rect.height() * 1.2,
         }
-        let focal = rect.height() * 1.2;
-        Some(
-            rect.center()
-                + egui::vec2(
-                    delta.dot(right) * focal / depth,
-                    -delta.dot(up) * focal / depth,
-                ),
-        )
     }
     fn interact(&mut self, ui: &egui::Ui, response: &egui::Response) {
         let delta = ui.input(|i| i.pointer.delta());
@@ -2926,8 +3006,9 @@ fn draw_scene(
 ) {
     let p = ui.painter().with_clip_rect(*rect);
     p.rect_filled(*rect, 8, Color32::from_rgb(13, 23, 34));
+    let view = camera.view(rect);
     let line3 = |a: Vec3, b: Vec3, width: f32, color: Color32| {
-        if let (Some(a), Some(b)) = (camera.project(a, rect), camera.project(b, rect)) {
+        if let (Some(a), Some(b)) = (view.project(a), view.project(b)) {
             p.line_segment([a, b], Stroke::new(width, color));
         }
     };
@@ -2941,7 +3022,7 @@ fn draw_scene(
         line3(Vec3::new(t, 0., -2.5), Vec3::new(t, 0., 2.5), 1., color);
         line3(Vec3::new(-2.5, 0., t), Vec3::new(2.5, 0., t), 1., color);
     }
-    draw_facing_cue(&p, rect, camera, s);
+    draw_facing_cue(&p, rect, &view, s);
     line3(
         Vec3::ZERO,
         Vec3::X * 0.45,
@@ -2955,7 +3036,7 @@ fn draw_scene(
         2.,
         Color32::from_rgb(97, 156, 245),
     );
-    if let Some(origin) = camera.project(Vec3::ZERO, rect) {
+    if let Some(origin) = view.project(Vec3::ZERO) {
         p.circle_filled(origin, 3., MUTED);
     }
     let label = if !s.calibrated {
@@ -2991,7 +3072,7 @@ fn draw_scene(
     }
     if s.calibrated && !s.joints.is_empty() {
         let mut bones = s.bones.clone();
-        let (eye, forward, _, _) = camera.basis();
+        let (eye, forward) = (view.eye, view.forward);
         bones.sort_by(|a, b| {
             let depth = |bone: &[usize; 2]| -> f32 {
                 let Some(j0) = s.joints.get(bone[0]) else {
@@ -3021,7 +3102,7 @@ fn draw_scene(
             if !position.is_finite() {
                 continue;
             }
-            if let Some(at) = camera.project(position, rect) {
+            if let Some(at) = view.project(position) {
                 let foot = match joint.name.as_str() {
                     "LeftAnkle" => Some(0),
                     "RightAnkle" => Some(1),
@@ -3070,7 +3151,7 @@ fn draw_scene(
             if !position.is_finite() {
                 continue;
             }
-            if let Some(at) = camera.project(position, rect) {
+            if let Some(at) = view.project(position) {
                 let color = if target.valid { TEAL } else { AMBER };
                 p.circle_stroke(at, 10., Stroke::new(1.5, color));
                 p.text(
@@ -3082,7 +3163,7 @@ fn draw_scene(
                 );
             }
             if show_axes {
-                draw_axes(&p, camera, rect, position, target.orientation, 0.13);
+                draw_axes(&p, &view, position, target.orientation, 0.13);
             }
         }
     } else {
@@ -3111,7 +3192,7 @@ fn draw_scene(
         ] {
             line3(points[a], points[b], 2., Color32::from_rgb(56, 73, 88));
         }
-        if let Some(at) = camera.project(Vec3::new(0., height + 0.15, 0.), rect) {
+        if let Some(at) = view.project(Vec3::new(0., height + 0.15, 0.)) {
             p.text(
                 at,
                 egui::Align2::CENTER_CENTER,
@@ -3124,8 +3205,8 @@ fn draw_scene(
             let side = if index % 2 == 0 { -1. } else { 1. };
             let row = (index / 2) as f32;
             let position = Vec3::new(side * 0.65, 1.55 - row * 0.45, 0.);
-            draw_axes(&p, camera, rect, position, tracker.orientation, 0.18);
-            if let Some(at) = camera.project(position + Vec3::new(0., -0.12, 0.), rect) {
+            draw_axes(&p, &view, position, tracker.orientation, 0.18);
+            if let Some(at) = view.project(position + Vec3::new(0., -0.12, 0.)) {
                 p.text(
                     at,
                     egui::Align2::CENTER_TOP,
@@ -3181,8 +3262,8 @@ fn draw_scene(
         ) {
             let position = Vec3::from_array(joint.position);
             if position.is_finite() {
-                draw_axes(&p, camera, rect, position, tracker.orientation, 0.28);
-                if let Some(at) = camera.project(position, rect) {
+                draw_axes(&p, &view, position, tracker.orientation, 0.28);
+                if let Some(at) = view.project(position) {
                     p.circle_stroke(at, 14., Stroke::new(2., AMBER));
                     p.text(
                         at + egui::vec2(16., 14.),
@@ -3233,7 +3314,7 @@ fn preview_facing(s: &Snapshot) -> Option<(Vec3, &'static str)> {
     }
 }
 
-fn draw_facing_cue(p: &egui::Painter, rect: &egui::Rect, camera: &Camera, s: &Snapshot) {
+fn draw_facing_cue(p: &egui::Painter, rect: &egui::Rect, view: &CameraView, s: &Snapshot) {
     let Some((direction, label)) = preview_facing(s) else {
         p.text(
             rect.right_top() + egui::vec2(-16., 16.),
@@ -3260,10 +3341,10 @@ fn draw_facing_cue(p: &egui::Painter, rect: &egui::Rect, camera: &Camera, s: &Sn
     let side = Vec3::new(-direction.z, 0., direction.x);
     let wing = tip - direction * 0.29;
     if let (Some(a), Some(b), Some(left), Some(right)) = (
-        camera.project(start, rect),
-        camera.project(tip, rect),
-        camera.project(wing + side * 0.19, rect),
-        camera.project(wing - side * 0.19, rect),
+        view.project(start),
+        view.project(tip),
+        view.project(wing + side * 0.19),
+        view.project(wing - side * 0.19),
     ) {
         p.line_segment([a, b], Stroke::new(9., BG));
         p.line_segment([a, b], Stroke::new(5., AMBER));
@@ -3277,7 +3358,7 @@ fn draw_facing_cue(p: &egui::Painter, rect: &egui::Rect, camera: &Camera, s: &Sn
     // A camera-relative compass remains readable when the floor arrow is edge-on
     // or has moved outside the viewport. Up points away from the camera.
     let center = rect.right_top() + egui::vec2(-41., 46.);
-    let (_, forward, right, _) = camera.basis();
+    let (forward, right) = (view.forward, view.right);
     let horizontal_forward = Vec3::new(forward.x, 0., forward.z).normalize_or_zero();
     let screen_direction =
         egui::vec2(direction.dot(right), -direction.dot(horizontal_forward)).normalized();
@@ -3304,8 +3385,7 @@ fn draw_facing_cue(p: &egui::Painter, rect: &egui::Rect, camera: &Camera, s: &Sn
 
 fn draw_axes(
     p: &egui::Painter,
-    camera: &Camera,
-    rect: &egui::Rect,
+    view: &CameraView,
     origin: Vec3,
     q: [f32; 4],
     length: f32,
@@ -3318,15 +3398,15 @@ fn draw_axes(
         return;
     }
     let q = q.normalize();
+    let Some(a) = view.project(origin) else {
+        return;
+    };
     for (axis, color) in [
         (Vec3::X, Color32::from_rgb(240, 105, 120)),
         (Vec3::Y, TEAL),
         (Vec3::Z, Color32::from_rgb(101, 162, 255)),
     ] {
-        if let (Some(a), Some(b)) = (
-            camera.project(origin, rect),
-            camera.project(origin + q * axis * length, rect),
-        ) {
+        if let Some(b) = view.project(origin + q * axis * length) {
             p.line_segment([a, b], Stroke::new(2.5, color));
             p.circle_filled(b, 3., color);
         }
@@ -3642,12 +3722,13 @@ mod optional_tracker_ui_tests {
 
     #[test]
     fn every_optional_heading_status_key_has_plain_words() {
-        // Every snake_case literal of the core module is a status key.
+        // Every snake_case string literal in the core module (excluding serde
+        // attribute lines) is a status key.
         let source = include_str!("../../tracking-core/src/optional_heading.rs");
         let keys: Vec<&str> = source
-            .split('"')
-            .skip(1)
-            .step_by(2)
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("#["))
+            .flat_map(|line| line.split('"').skip(1).step_by(2))
             .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
             .collect();
         assert!(keys.len() >= 15, "{keys:?}");

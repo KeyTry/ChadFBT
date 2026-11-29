@@ -12,5 +12,16 @@
       "type": "pose",
       "binding_image_point": [63, 148]
     }
+  },
+  "tracker_types": {
+    "TrackerRole_Handed": "chadfbt_tracker",
+    "TrackerRole_Waist": "vive_tracker_waist",
+    "TrackerRole_Chest": "vive_tracker_chest",
+    "TrackerRole_LeftFoot": "vive_tracker_left_foot",
+    "TrackerRole_RightFoot": "vive_tracker_right_foot",
+    "TrackerRole_LeftKnee": "vive_tracker_left_knee",
+    "TrackerRole_RightKnee": "vive_tracker_right_knee",
+    "TrackerRole_LeftElbow": "vive_tracker_left_elbow",
+    "TrackerRole_RightElbow": "vive_tracker_right_elbow"
   }
 }

@@ -139,6 +139,19 @@ impl CalibrationRequestController {
         }
     }
 
+    /// Whether `now` still leaves at least `margin_secs` before the active
+    /// request's fixed deadline. Used before mutating tracking-core state so
+    /// a late synchronous attempt is rejected cleanly without wiping a valid
+    /// prior calibration.
+    pub fn within_deadline(&self, now: f64, margin_secs: f64) -> bool {
+        now.is_finite()
+            && margin_secs.is_finite()
+            && margin_secs >= 0.0
+            && self
+                .deadline_at
+                .is_some_and(|deadline| now + margin_secs < deadline)
+    }
+
     /// Feeds the current movement-calibration readiness (sampled by the
     /// runtime) and returns permission for one synchronous finish attempt.
     /// `blocking` is the latest human-readable list of blockers, kept for the

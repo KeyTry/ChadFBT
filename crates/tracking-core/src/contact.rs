@@ -53,6 +53,15 @@ pub struct ContactConfig {
     /// feet are not moving relative to each other. False grants it regardless.
     pub require_double_support: bool,
     pub double_support_relative_speed_mps: f32,
+    /// Certified foot-IMU linear acceleration (gravity-removed, m/s²) above which
+    /// contact on that foot is released immediately without waiting for kinematic
+    /// finite-difference velocity lag. Non-positive disables.
+    #[serde(default = "default_foot_release_acceleration_mps2")]
+    pub foot_release_acceleration_mps2: f32,
+}
+
+fn default_foot_release_acceleration_mps2() -> f32 {
+    6.0
 }
 
 impl Default for ContactConfig {
@@ -74,6 +83,7 @@ impl Default for ContactConfig {
             torso_allowance_gain: 0.5,
             require_double_support: true,
             double_support_relative_speed_mps: 0.30,
+            foot_release_acceleration_mps2: default_foot_release_acceleration_mps2(),
         }
     }
 }
@@ -106,8 +116,12 @@ impl ContactConfig {
     /// foot: the entry and exit thresholds (speed, height, yaw rate, vertical
     /// speed, planted yaw budget) times `stickiness`, the settling dwell divided
     /// by it. Everything else is unchanged. Enter-below-exit ordering is kept
-    /// for any positive factor.
+    /// for any positive factor; non-positive or nonfinite input returns `self`
+    /// unchanged.
     pub fn with_stickiness(self, stickiness: f32) -> Self {
+        if !stickiness.is_finite() || stickiness <= 0.0 {
+            return self;
+        }
         let k = stickiness;
         Self {
             enter_speed_mps: self.enter_speed_mps * k,
@@ -184,6 +198,7 @@ impl FootState {
             self.phase = ContactPhase::Swing;
             self.since_secs = at_secs;
         }
+        self.turned = 0.0;
     }
 
     fn forget_history(&mut self) {
@@ -374,30 +389,16 @@ impl ContactTracker {
             .filter(|&foot| valid[foot])
             .map(|foot| ankles[foot].y)
             .fold(f32::INFINITY, f32::min);
-        // Double-support cue from the previous update's phases and smoothed velocities:
-        // both feet in contact and not moving relative to each other.
-        let relative_speed = match (self.feet[0].velocity, self.feet[1].velocity) {
-            (Some(left), Some(right)) => (right - left).length(),
-            _ => f32::INFINITY,
-        };
-        self.double_support = valid[0]
-            && valid[1]
-            && self
-                .feet
-                .iter()
-                .all(|foot| foot.phase != ContactPhase::Swing)
-            && relative_speed < self.config.double_support_relative_speed_mps;
-        self.torso_granted = if self.double_support || !self.config.require_double_support {
-            self.torso_allowance
-        } else {
-            0.0
-        };
         let speed_cap = if self.config.max_speed_allowance_mps.is_finite() {
             self.config.max_speed_allowance_mps.max(0.0)
         } else {
             0.0
         };
 
+        // Pass 1: compute current-frame height, smoothed velocity, yaw rate and
+        // vertical turn for both feet before evaluating the double-support cue.
+        let mut step_ok = [false; 2];
+        let mut turns = [0.0_f32; 2];
         for foot in 0..2 {
             let state = &mut self.feet[foot];
             if !valid[foot] {
@@ -436,15 +437,46 @@ impl ContactTracker {
             }
             state.velocity = Some(velocity);
             state.yaw_rate = Some(yaw_rate);
+            turns[foot] = turn;
+            step_ok[foot] = true;
+        }
 
+        // Double-support cue using current-frame smoothed velocities so liftoff
+        // immediately revokes torso allowance on the same frame.
+        let relative_speed = match (self.feet[0].velocity, self.feet[1].velocity) {
+            (Some(left), Some(right)) if step_ok[0] && step_ok[1] => (right - left).length(),
+            _ => f32::INFINITY,
+        };
+        let cue_double_support = step_ok[0]
+            && step_ok[1]
+            && self
+                .feet
+                .iter()
+                .all(|foot| foot.phase != ContactPhase::Swing)
+            && relative_speed < self.config.double_support_relative_speed_mps;
+        self.torso_granted = if cue_double_support || !self.config.require_double_support {
+            self.torso_allowance
+        } else {
+            0.0
+        };
+
+        // Pass 2: apply contact entry/exit hysteresis using the current-frame
+        // torso allowance.
+        let config = &self.config;
+        for foot in 0..2 {
+            if !step_ok[foot] {
+                continue;
+            }
+            let state = &mut self.feet[foot];
+            let velocity = state.velocity.unwrap();
+            let yaw_rate = state.yaw_rate.unwrap();
             let speed = velocity.length();
             let yaw_dps = yaw_rate.to_degrees().abs();
-            let config = &self.config;
             let allowance = (self.speed_allowance[foot] + self.torso_granted).min(speed_cap);
             if state.phase == ContactPhase::Swing {
                 state.turned = 0.0;
             } else {
-                state.turned += turn;
+                state.turned += turns[foot];
             }
             let budget = config.max_planted_yaw_degrees;
             let pivoted = budget > 0.0 && state.turned.to_degrees().abs() > budget;
@@ -468,8 +500,7 @@ impl ContactTracker {
                 }
                 ContactPhase::Settling => {
                     if !enter || pivoted || lifting {
-                        state.phase = ContactPhase::Swing;
-                        state.since_secs = at_secs;
+                        state.release(at_secs);
                     } else if at_secs - state.since_secs >= f64::from(config.settle_secs) {
                         state.phase = ContactPhase::Planted;
                         state.since_secs = at_secs;
@@ -477,12 +508,16 @@ impl ContactTracker {
                 }
                 ContactPhase::Planted => {
                     if exit {
-                        state.phase = ContactPhase::Swing;
-                        state.since_secs = at_secs;
+                        state.release(at_secs);
                     }
                 }
             }
         }
+        self.double_support = cue_double_support
+            && self
+                .feet
+                .iter()
+                .all(|foot| foot.phase != ContactPhase::Swing);
         self.contacts()
     }
 

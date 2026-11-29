@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force (Join-Path $PSScriptRoot 'build') | Out-Null
 Push-Location $PSScriptRoot
 try {
     # This compiles only the offline fixture harness; it does not overwrite the registered DLL.
-    $commands = 'call "' + $developer + '" >nul && cl /nologo /std:c++17 /EHsc /W4 /O2 /I src tests\wire_tests.cpp /Fo:build\wire_tests.obj /link /OUT:build\wire-tests.exe && build\wire-tests.exe tests\fixtures\pose-validity.txt tests\fixtures\anchor-v2.hex && cl /nologo /std:c++17 /EHsc /W4 /O2 /I src /I third_party\openvr tests\receiver_tests.cpp /Fo:build\receiver_tests.obj /link /OUT:build\receiver-tests.exe && build\receiver-tests.exe tests\fixtures\target-v1.hex tests\fixtures\target-v2.hex'
+    $commands = 'call "' + $developer + '" >nul && cl /nologo /std:c++17 /EHsc /W4 /O2 /I src tests\wire_tests.cpp /Fo:build\wire_tests.obj /link /OUT:build\wire-tests.exe && build\wire-tests.exe tests\fixtures\pose-validity.txt tests\fixtures\anchor-v2.hex && cl /nologo /std:c++17 /EHsc /W4 /O2 /I src /I third_party\openvr tests\receiver_tests.cpp /Fo:build\receiver_tests.obj /link /OUT:build\receiver-tests.exe && build\receiver-tests.exe tests\fixtures\target-v1.hex tests\fixtures\target-v2.hex && cl /nologo /std:c++17 /EHsc /W4 /O2 /I src /I third_party\openvr tests\tracker_role_tests.cpp /Fo:build\tracker_role_tests.obj /link /OUT:build\tracker-role-tests.exe && build\tracker-role-tests.exe'
     & cmd.exe /d /c $commands
     if ($LASTEXITCODE -ne 0) { throw "Native receiver test failed with exit code $LASTEXITCODE." }
 } finally { Pop-Location }

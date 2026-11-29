@@ -279,5 +279,68 @@ int main(int argc,char** argv) {
         reg.reset(); reg.add_pending(add); CHECK(added.size()==2 && !reg.attempted(1));
         reg.request(7); reg.add_pending(add); CHECK(added.back()==7 && reg.attempted(7));
     }
+
+    // 10-point elbow slots (6 = left_elbow, 7 = right_elbow): valid poses transform
+    // into raw space, lazily request registration only when valid, and hold on loss.
+    {
+        TargetReceiver rx(at(0)); PosePublisher pub; SlotRegistry reg;
+        std::array<uint32_t,8> ids{}; ids.fill(vr::k_unTrackedDeviceIndexInvalid);
+        std::vector<std::pair<size_t,vr::DriverPose_t>> sent; std::vector<size_t> added;
+        auto submit=[&](size_t slot,uint32_t device,const vr::DriverPose_t& p) {
+            CHECK(device==ids[slot] && device!=vr::k_unTrackedDeviceIndexInvalid);
+            sent.emplace_back(slot,p);
+        };
+        auto request=[&](size_t slot) { reg.request(slot); };
+
+        TargetFrame f=frame;
+        f.header.session=10; f.header.sequence=1; f.header.flags=kFlagApplyAngularVelocity; f.pose_age_secs=0.01f;
+        for(auto& p:f.poses) { p=WirePose{}; p.q[0]=1; }
+        // Identity raw_from_standing with a neutral synthetic translation (+1, +2, +3).
+        const float raw_from_standing[12]={1,0,0,1, 0,1,0,2, 0,0,1,3};
+        std::memcpy(f.header.raw_from_standing,raw_from_standing,sizeof(raw_from_standing));
+
+        f.poses[6].valid=1;
+        f.poses[6].p[0]=-0.5f; f.poses[6].p[1]=1.0f; f.poses[6].p[2]=-0.25f;
+        f.poses[6].q[0]=1.0f; f.poses[6].q[1]=0; f.poses[6].q[2]=0; f.poses[6].q[3]=0;
+        f.poses[6].v[0]=0.5f; f.poses[6].v[1]=-0.25f; f.poses[6].v[2]=0.125f;
+        f.poses[6].w[0]=0; f.poses[6].w[1]=1.5f; f.poses[6].w[2]=0;
+
+        f.poses[7].valid=1;
+        f.poses[7].p[0]=0.5f; f.poses[7].p[1]=1.0f; f.poses[7].p[2]=-0.25f;
+        f.poses[7].q[0]=0.70710678f; f.poses[7].q[1]=0; f.poses[7].q[2]=0.70710678f; f.poses[7].q[3]=0;
+        f.poses[7].v[0]=-0.5f; f.poses[7].v[1]=0.25f; f.poses[7].v[2]=-0.125f;
+        f.poses[7].w[0]=0; f.poses[7].w[1]=-1.5f; f.poses[7].w[2]=0;
+
+        CHECK(rx.accept(&f,sizeof(f),true,at(0)));
+        pub.publish(rx,at(0),true,ids,submit,request);
+        reg.add_pending([&](size_t s) { added.push_back(s); });
+        CHECK(sent.empty() && added==std::vector<size_t>({6,7}));
+        for(size_t s:{0,1,2,3,4,5}) CHECK(!pub.seen_valid(s) && !reg.attempted(s));
+
+        ids[6]=26; ids[7]=27;
+        pub.publish(rx,at(5),false,ids,submit,request);
+        CHECK(sent.size()==2 && sent[0].first==6 && sent[1].first==7);
+        const auto& le=sent[0].second;
+        CHECK(le.poseIsValid && le.deviceIsConnected && le.result==vr::TrackingResult_Running_OK);
+        CHECK(near(le.vecPosition[0],0.5) && near(le.vecPosition[1],3.0) && near(le.vecPosition[2],2.75));
+        CHECK(near(le.qRotation.w,1.0) && near(le.qRotation.x,0) && near(le.qRotation.y,0) && near(le.qRotation.z,0));
+        CHECK(near(le.vecVelocity[0],0.5) && near(le.vecVelocity[1],-0.25) && near(le.vecVelocity[2],0.125));
+        CHECK(near(le.vecAngularVelocity[1],1.5) && near(le.poseTimeOffset,-0.015));
+
+        const auto& re=sent[1].second;
+        CHECK(re.poseIsValid && re.deviceIsConnected && re.result==vr::TrackingResult_Running_OK);
+        CHECK(near(re.vecPosition[0],1.5) && near(re.vecPosition[1],3.0) && near(re.vecPosition[2],2.75));
+        CHECK(near(re.qRotation.w,0.70710678) && near(re.qRotation.y,0.70710678));
+        CHECK(near(re.vecVelocity[0],-0.5) && near(re.vecVelocity[1],0.25) && near(re.vecVelocity[2],-0.125));
+        CHECK(near(re.vecAngularVelocity[1],-1.5));
+
+        // Dropping left_elbow holds its last valid pose out of range while right_elbow stays live.
+        f.header.sequence=2; f.poses[6]=WirePose{}; f.poses[6].q[0]=1;
+        CHECK(rx.accept(&f,sizeof(f),true,at(15)));
+        sent.clear(); pub.publish(rx,at(15),true,ids,submit,request);
+        CHECK(sent.size()==2 && sent[0].first==6 && out_of_range(sent[0].second));
+        CHECK(near(sent[0].second.vecPosition[0],0.5) && near(sent[0].second.vecPosition[1],3.0) && zero(sent[0].second.vecVelocity));
+        CHECK(sent[1].first==7 && sent[1].second.poseIsValid);
+    }
     std::cout << "Receiver v1/v2 fixture, velocity, pose age, invalidation, sequencing, drain, publish and lazy-registration tests passed.\n";
 }

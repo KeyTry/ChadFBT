@@ -157,8 +157,15 @@ fn effective_config(
     options: &DumpOptions,
 ) -> Result<TrackingConfig, Box<dyn Error>> {
     if let Some(patch) = &options.estimator_overrides {
+        let mut patch = patch.clone();
+        if let Some(object) = patch.as_object_mut()
+            && let Some(hold) = object.remove("enable_stationary_yaw_hold")
+        {
+            config.enable_stationary_yaw_hold = serde_json::from_value(hold)
+                .map_err(|error| format!("--estimator enable_stationary_yaw_hold: {error}"))?;
+        }
         let mut value = serde_json::to_value(&config.estimator)?;
-        merge_json(&mut value, patch);
+        merge_json(&mut value, &patch);
         config.estimator = serde_json::from_value(value)
             .map_err(|error| format!("--estimator overrides: {error}"))?;
     }
@@ -323,11 +330,17 @@ impl<W: Write> Replayer<'_, W> {
             }
             Record::Sample { sample, rejected } => {
                 self.catch_up(sample.received_at_secs)?;
+                let held = matches!(
+                    sample.provenance,
+                    tracking_core::SensorProvenance::FirmwareHeld { .. }
+                );
                 let replayed_rejected = self.core.ingest(sample).is_err();
                 if replayed_rejected != rejected.is_some() {
                     self.summary.outcome_mismatches += 1;
                 }
-                self.new_data = true;
+                if !held && !replayed_rejected {
+                    self.new_data = true;
+                }
                 self.solve_if_due()?;
             }
             Record::Anchors { at, anchors } => {
@@ -662,5 +675,65 @@ mod tests {
             };
             assert!(dump_reader(text.as_bytes(), &mut Vec::new(), &invalid).is_err());
         }
+    }
+
+    #[test]
+    fn held_or_rejected_samples_do_not_trigger_extra_250hz_solves() {
+        let mut core = TrackingCore::new(TrackingConfig::default()).unwrap();
+        core.set_assignments(vec![RoleAssignment {
+            sensor_id: "s/0".into(),
+            role: Role::Hip,
+        }])
+        .unwrap();
+        let line = |record: &Record| serde_json::to_string(record).unwrap() + "\n";
+        let mut text = line(&Record::Header {
+            version: 1,
+            config: core.config().clone(),
+            profile: core.export_profile(),
+            note: String::new(),
+        });
+        // One measured sample at t=1.0, then held samples every 5 ms for 0.1 s.
+        text += &line(&Record::Sample {
+            sample: SensorSample {
+                id: "s/0".into(),
+                orientation_xyzw: [0., 0., 0., 1.],
+                received_at_secs: 1.0,
+                acceleration_mps2: None,
+                provenance: SensorProvenance::Measured,
+            },
+            rejected: None,
+        });
+        for k in 1..=20 {
+            let at = 1.0 + f64::from(k) * 0.005;
+            text += &line(&Record::Sample {
+                sample: SensorSample {
+                    id: "s/0".into(),
+                    orientation_xyzw: [0., 0., 0., 1.],
+                    received_at_secs: 1.0,
+                    acceleration_mps2: None,
+                    provenance: SensorProvenance::FirmwareHeld {
+                        firmware: "0.7.2".into(),
+                        observed_at_secs: at,
+                        last_transport_at_secs: at,
+                        continuity_since_secs: 1.0,
+                        sensor_status_healthy: true,
+                        sequence_contiguous: true,
+                    },
+                },
+                rejected: None,
+            });
+        }
+        let mut out = Vec::new();
+        let summary = dump_reader(text.as_bytes(), &mut out, &DumpOptions {
+            every: 1,
+            estimator_overrides: Some(serde_json::json!({"enable_stationary_yaw_hold": true})),
+            raw_dimensions: false,
+        })
+        .unwrap();
+        // Only the initial measured sample solves immediately; held tokens keep
+        // the 100 Hz floor rather than pacing at 200 Hz.
+        assert!(summary.solves <= 2, "expected <= 2 solves, got {}", summary.solves);
+        let header = &lines(&out)[0];
+        assert_eq!(header["config"]["enable_stationary_yaw_hold"], true);
     }
 }

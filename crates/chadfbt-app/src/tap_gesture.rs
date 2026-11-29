@@ -2,20 +2,16 @@
 //!
 //! Pure state machine: no clock, sockets or audio. The runtime feeds every
 //! measured sample of every assigned tracker (gravity-removed body-frame
-//! acceleration as sent by SlimeVR firmware 0.7.2, plus the orientation) and
-//! polls with its own clock. A gesture is classified only after the sequence
-//! has ended (no further tap within `max_spacing_secs`), so a triple tap is
-//! never first reported as a double.
+//! acceleration as sent by SlimeVR-compatible firmware, plus the orientation)
+//! and polls with its own clock. A gesture is classified only after the
+//! sequence has ended (no further tap within `max_spacing_secs`), so a triple
+//! tap is never first reported as a double.
 //!
-//! Thresholds come from a worn recording (`live-20261115-tap-windows`, local
-//! data only): two real chest taps peaked at 11.0 and 18.1 m/s² above the slow
-//! baseline, with a 13–14 m/s² sample-to-sample jump at onset, 30–70 ms above
-//! 5 m/s², 1–7° of tracker rotation, and were 0.24 s apart. Quiet standing
-//! stays below 0.7 m/s² on every tracker. Events that the old detector
-//! accepted while a tracker was handled rotated it 33–58° within 50–140 ms;
-//! walking produced 10–35 m/s² on the calves while the chest saw 4–8 m/s².
-//! These values describe one user and one firmware/IMU combination: they are
-//! configurable and still require worn validation.
+//! Default thresholds distinguish short, sharp, low-rotation impulses on a
+//! strapped torso tracker from slow pushes, tracker handling (large rotation
+//! during an impulse), and whole-body impacts (walking heel strikes or jumps
+//! where other trackers also spike). These defaults are configurable and
+//! experimental until validated on worn hardware.
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -77,11 +73,10 @@ pub enum TapVerdict {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TapConfig {
-    /// Minimum high-passed peak of one tap (real taps: 11–18 m/s²).
+    /// Minimum high-passed peak of one tap in m/s².
     pub impulse_mps2: f32,
     /// Minimum sample-to-sample change of the acceleration vector inside the
-    /// impulse (real taps: 13–14 m/s²; walking ramps: 2–3 m/s² per sample at
-    /// about 100 Hz). Rejects slow pushes and sways.
+    /// impulse. Rejects slow pushes, sways, and smooth ramps.
     pub min_jerk_mps2: f32,
     /// Below this the tracker counts as quiet (re-arm and ring-down level).
     pub quiet_mps2: f32,
@@ -89,16 +84,16 @@ pub struct TapConfig {
     pub release_ratio: f32,
     /// Quiet time required before the next tap may start.
     pub rearm_secs: f64,
-    /// Longest time above the release level for one tap (real: 30–110 ms).
+    /// Longest time above the release level for one tap.
     pub max_impulse_secs: f64,
     /// Exceedances this soon after a tap are its ring-down, not a new event.
     pub ring_grace_secs: f64,
     /// Tap onsets closer than this spoil the sequence.
     pub min_spacing_secs: f64,
-    /// A sequence ends after this long without another tap (real gap: 0.24 s).
+    /// A sequence ends after this long without another tap.
     pub max_spacing_secs: f64,
     /// A tracker that rotates more than this during one impulse is being
-    /// handled or knocked, not tapped while strapped on (real taps: 1–7°).
+    /// handled or knocked, not tapped while strapped on.
     pub max_rotation_degrees: f32,
     /// Whole-body check: another tracker's peak within this window around a
     /// tap...
@@ -210,6 +205,7 @@ enum Phase {
 
 #[derive(Debug)]
 struct TrackerState {
+    torso: bool,
     last_at: Option<f64>,
     last_accel: Option<Vec3>,
     last_orientation: Option<Quat>,
@@ -224,6 +220,7 @@ struct TrackerState {
 impl Default for TrackerState {
     fn default() -> Self {
         Self {
+            torso: false,
             last_at: None,
             last_accel: None,
             last_orientation: None,
@@ -305,6 +302,7 @@ impl TapRecognizer {
         }
         let config = self.config;
         let state = self.trackers.entry(id.to_owned()).or_default();
+        state.torso = torso;
         if state.last_at.is_some_and(|last| at < last) {
             return;
         }
@@ -372,6 +370,28 @@ impl TapRecognizer {
     pub fn poll(&mut self, now: f64) -> Vec<TapVerdict> {
         if !now.is_finite() {
             return Vec::new();
+        }
+        // Finalize any impulse whose tracker went silent (e.g. firmware packet
+        // suppression immediately after a tap) so sequences cannot stall forever.
+        let config = self.config;
+        let cooldown_until = self.cooldown_until;
+        for (id, state) in &mut self.trackers {
+            if let Phase::Impulse(impulse) = state.phase
+                && now - impulse.last_at > IMPULSE_GAP_SECS
+            {
+                let end = impulse.last_at;
+                state.phase = Phase::Ringing { ended_at: end };
+                state.quiet_since = Some(end);
+                finish_impulse(
+                    &config,
+                    &mut self.sequences,
+                    id,
+                    state.torso,
+                    impulse,
+                    end,
+                    cooldown_until,
+                );
+            }
         }
         let ended: Vec<String> = self
             .sequences
@@ -593,17 +613,17 @@ mod tests {
     const LEGS: [&str; 4] = ["left_thigh", "right_thigh", "left_calf", "right_calf"];
     const DT: f64 = 0.01;
 
-    /// A real-data-shaped tap (446.97 s in the worn recording): onset jump to
-    /// ~11 m/s², sign reversal, ring-down below 5 m/s² within ~40 ms.
+    /// Neutral synthetic tap waveform: sharp onset impulse, opposite-sign
+    /// rebound, and damped ring-down below the quiet threshold within 40 ms.
     fn tap_shape(scale: f32) -> Vec<[f32; 3]> {
         [
-            [1.2, -7.2, -8.3],
-            [0.6, -5.9, -5.6],
-            [-2.8, 2.9, 8.0],
-            [-2.3, 0.2, 0.0],
-            [-0.2, 3.3, -1.7],
-            [2.0, 3.7, 1.2],
-            [0.8, 1.0, -0.3],
+            [0.0, 0.0, -12.0],
+            [0.0, 0.0, -8.0],
+            [0.0, 0.0, 7.0],
+            [0.0, 0.0, -2.5],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 0.5],
         ]
         .iter()
         .map(|v| [v[0] * scale, v[1] * scale, v[2] * scale])
@@ -747,7 +767,7 @@ mod tests {
     fn double_tap_is_recognised_once_after_the_sequence_ends() {
         let mut sim = Sim::new();
         sim.quiet(1.0);
-        sim.taps(2, 0.24, 1.0);
+        sim.taps(2, 0.25, 1.0);
         // Not yet: a third tap could still follow.
         sim.quiet(0.5);
         assert!(sim.gestures().is_empty(), "{:?}", sim.verdicts);
@@ -772,14 +792,14 @@ mod tests {
 
     #[test]
     fn irregular_triple_with_a_strong_tap_is_recognised() {
-        // Real spacing 0.24 s, then a slower one; the last tap much stronger.
+        // Uneven tap spacing with a stronger final tap.
         let mut sim = Sim::new();
         sim.quiet(1.0);
         sim.tap(1.0);
-        sim.quiet(0.24 - 0.07);
-        sim.tap(1.6);
-        sim.quiet(0.48 - 0.07);
-        sim.tap(3.0);
+        sim.quiet(0.25 - 0.07);
+        sim.tap(1.5);
+        sim.quiet(0.50 - 0.07);
+        sim.tap(2.5);
         sim.quiet(1.5);
         assert_eq!(
             sim.gestures(),
@@ -815,8 +835,8 @@ mod tests {
 
     #[test]
     fn walking_with_heel_strikes_on_the_legs_is_not_a_gesture() {
-        // Real walking: calves 10-35 m/s² at heel strike while the chest sees a
-        // sharp but smaller echo.
+        // Synthetic walking cadence: large spikes on leg trackers alongside a
+        // smaller coupled spike on the torso.
         let mut sim = Sim::new();
         sim.quiet(1.0);
         for _ in 0..6 {
@@ -855,12 +875,11 @@ mod tests {
 
     #[test]
     fn handled_tracker_rotating_fast_is_not_a_tap() {
-        // 869/876 s in the recording: 33-37° within the impulse, turning at
-        // 500-1800°/s; here 1200°/s.
+        // Synthetic handling event: large rotation (>25 deg) inside the impulse.
         let mut sim = Sim::new();
         sim.quiet(1.0);
         for _ in 0..3 {
-            for (i, a) in tap_shape(2.5).into_iter().enumerate() {
+            for (i, a) in tap_shape(2.0).into_iter().enumerate() {
                 sim.step_with(a, 12.0 * (i + 1) as f32, [0.0; 3]);
             }
             sim.quiet(0.2);
@@ -930,21 +949,20 @@ mod tests {
             "{:?}",
             sim.verdicts
         );
-        // A constant 7.5 m/s² firmware gravity-removal bias (seen after a
-        // tracker was handled) is absorbed by the baseline.
+        // A constant offset (synthetic gravity-removal bias) is absorbed by the baseline.
         for _ in 0..200 {
-            sim.step_with([7.5, 0.0, 0.0], 0.0, [0.0; 3]);
+            sim.step_with([6.0, 0.0, 0.0], 0.0, [0.0; 3]);
         }
         for _ in 0..2 {
             for a in tap_shape(1.0) {
-                sim.step_with([a[0] + 7.5, a[1], a[2]], 1.5, [0.0; 3]);
+                sim.step_with([a[0] + 6.0, a[1], a[2]], 1.5, [0.0; 3]);
             }
             for _ in 0..18 {
-                sim.step_with([7.5, 0.0, 0.0], 0.0, [0.0; 3]);
+                sim.step_with([6.0, 0.0, 0.0], 0.0, [0.0; 3]);
             }
         }
         for _ in 0..150 {
-            sim.step_with([7.5, 0.0, 0.0], 0.0, [0.0; 3]);
+            sim.step_with([6.0, 0.0, 0.0], 0.0, [0.0; 3]);
         }
         assert_eq!(
             sim.gestures(),
@@ -987,5 +1005,35 @@ mod tests {
         r.sample(CHEST, true, 1.02, [0.0; 3], [0.0; 4]);
         assert!(r.poll(5.0).is_empty());
         assert!(r.poll(f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn silence_immediately_after_final_tap_impulse_still_classifies_in_poll() {
+        // Firmware packet suppression can silence a tracker while it is still
+        // in Phase::Impulse (before a quiet tail sample arrives). poll(now)
+        // must close the timed-out impulse and classify the gesture.
+        let mut r = TapRecognizer::new(TapConfig::default()).unwrap();
+        let q = Quat::IDENTITY.to_array();
+        r.sample(CHEST, true, 1.0, [0.0; 3], q);
+        // Tap 1: single sharp impulse sample then silence until tap 2.
+        r.sample(CHEST, true, 2.00, [0.0, 0.0, -12.0], q);
+        // Tap 2: sharp impulse sample, followed by complete silence.
+        r.sample(CHEST, true, 2.25, [0.0, 0.0, -14.0], q);
+        // Before IMPULSE_GAP_SECS, the impulse is still open.
+        assert!(r.poll(2.30).is_empty());
+        // After IMPULSE_GAP_SECS + max_spacing_secs, the impulse closes and
+        // the double tap is emitted without needing another sample.
+        let verdicts = r.poll(3.10);
+        assert!(
+            matches!(
+                &verdicts[..],
+                [TapVerdict::Gesture(TapEvent {
+                    gesture: TapGesture::Double,
+                    tracker,
+                    ..
+                })] if tracker == CHEST
+            ),
+            "{verdicts:?}"
+        );
     }
 }

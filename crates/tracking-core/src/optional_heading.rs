@@ -60,7 +60,7 @@
 //! forearm-length residual is one scalar: it is driven only into its dead
 //! band, and can stall where its yaw gradient vanishes.
 
-use crate::{Anchors, Role, Segment, TrackingCore, usable_anchor, wrap_angle};
+use crate::{Anchors, Role, RoleSegments, Segment, TrackingCore, usable_anchor, wrap_angle};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +103,12 @@ pub struct OptionalHeadingConfig {
     pub arm_deadband_m: f32,
     pub arm_max_residual_m: f32,
     pub arm_rate_degrees_per_sec: f32,
+    /// Conservative bounded re-acquisition rate (deg/s) when an active,
+    /// reachable hand anchor has sufficient yaw leverage while the elbow
+    /// residual exceeds `arm_max_residual_m` (confidence stays demoted until
+    /// residual settles back within bounds).
+    #[serde(default = "default_arm_reacquire_rate")]
+    pub arm_reacquire_rate_degrees_per_sec: f32,
     /// Minimum |d residual / d yaw| (m/rad) for the elbow to be steered.
     pub arm_min_gradient_m_per_rad: f32,
     /// Extra reach beyond the arm's length before the hand is ignored.
@@ -113,6 +119,10 @@ pub struct OptionalHeadingConfig {
     pub hand_motion_window_secs: f64,
     /// Confidence factor of an elbow that disagrees with the hand.
     pub arm_inconsistent_confidence: f32,
+}
+
+fn default_arm_reacquire_rate() -> f32 {
+    1.5
 }
 
 impl Default for OptionalHeadingConfig {
@@ -139,6 +149,7 @@ impl Default for OptionalHeadingConfig {
             arm_deadband_m: 0.06,
             arm_max_residual_m: 0.25,
             arm_rate_degrees_per_sec: 3.0,
+            arm_reacquire_rate_degrees_per_sec: default_arm_reacquire_rate(),
             arm_min_gradient_m_per_rad: 0.12,
             arm_reach_margin_m: 0.10,
             hand_motion_m: 0.01,
@@ -181,6 +192,7 @@ impl OptionalHeadingConfig {
             && positive(self.arm_max_residual_m)
             && self.arm_deadband_m < self.arm_max_residual_m
             && positive(self.arm_rate_degrees_per_sec)
+            && positive(self.arm_reacquire_rate_degrees_per_sec)
             && positive(self.arm_min_gradient_m_per_rad)
             && self.arm_reach_margin_m.is_finite()
             && (0.0..=1.0).contains(&self.arm_reach_margin_m)
@@ -428,11 +440,12 @@ impl TrackingCore {
     /// whether or not a guard currently suppresses it.
     fn optional_certified(&self, role: Role) -> bool {
         self.assignments.contains_key(&role)
+            && self.mounting.contains_key(&role)
             && self.direction_session_valid
             && self.functional_roles.contains(&role)
     }
 
-    fn sensor_acceleration(&self, role: Role) -> Option<f32> {
+    pub(crate) fn sensor_acceleration(&self, role: Role) -> Option<f32> {
         self.assignments
             .get(&role)
             .and_then(|id| self.samples.get(id))
@@ -450,12 +463,22 @@ impl TrackingCore {
             .is_some_and(|state| !state.sensor_unhealthy && state.rate.has_live_rate(now))
     }
 
+    /// The transport is actively vouching for unchanged-rotation packet
+    /// suppression on this sensor (even before `stale_after_secs` elapses and
+    /// `Segment::held` flips true).
+    fn sensor_has_active_hold(&self, role: Role, now: f64) -> bool {
+        self.assignments
+            .get(&role)
+            .and_then(|id| self.samples.get(id))
+            .is_some_and(|state| crate::held_evidence(state, now).is_some())
+    }
+
     fn add_optional_yaw(
         &mut self,
         role: Role,
         slot: usize,
         step: f32,
-        segments: &mut std::collections::BTreeMap<Role, Segment>,
+        segments: &mut RoleSegments,
     ) {
         if step == 0.0 || !step.is_finite() {
             return;
@@ -463,8 +486,8 @@ impl TrackingCore {
         let yaw = self.yaw.entry(role).or_insert(0.0);
         *yaw = wrap_angle(*yaw + step);
         self.optional_heading.total[slot] += step;
-        let segment = segments[&role];
-        segments.insert(role, rotate_segment(segment, step));
+        let segment = segments[role];
+        segments[role] = rotate_segment(segment, step);
     }
 
     /// The transport saw this sensor restart. A core role is the caller's
@@ -499,7 +522,7 @@ impl TrackingCore {
         dt: f32,
         anchors: &Anchors,
         neck: Vec3,
-        segments: &mut std::collections::BTreeMap<Role, Segment>,
+        segments: &mut RoleSegments,
     ) -> Vec<OptionalHeadingDiagnostic> {
         let config = self.config.estimator.optional_heading.clone();
         let mut diagnostics = Vec::new();
@@ -550,7 +573,7 @@ impl TrackingCore {
                 );
                 if diagnostic.anchored {
                     foot_anchors[side] =
-                        crate::chain::lateral_heading(segments[&foot_role].rotation);
+                        crate::chain::lateral_heading(segments[foot_role].rotation);
                 }
             }
             diagnostic.guarded = self.optional_heading.foot_guard[side].set;
@@ -559,7 +582,7 @@ impl TrackingCore {
         }
         self.stance.set_foot_anchor(foot_anchors);
         let body = self.config.anthropometrics.clone();
-        let chest = segments[&Role::Chest];
+        let chest = segments[Role::Chest];
         for (side, (arm_role, hand, sign)) in [
             (Role::LeftUpperArm, anchors.left_hand.as_ref(), -1.0_f32),
             (Role::RightUpperArm, anchors.right_hand.as_ref(), 1.0),
@@ -601,7 +624,7 @@ impl TrackingCore {
             let hand_moving = motion
                 .moved_at
                 .is_some_and(|t| now >= t && now - t <= config.hand_motion_window_secs);
-            let arm = segments[&arm_role];
+            let arm = segments[arm_role];
             let mut inconsistent = false;
             let mut consistent = false;
             diagnostic.status = if !config.enable_arm {
@@ -636,7 +659,28 @@ impl TrackingCore {
                         let outside = o.residual_m.abs() - config.arm_deadband_m;
                         if o.residual_m.abs() > config.arm_max_residual_m {
                             inconsistent = true;
-                            "large_residual_hand_or_mounting_ambiguous"
+                            if o.gradient_m_per_rad.abs() >= config.arm_min_gradient_m_per_rad
+                                && !self
+                                    .sensor_acceleration(arm_role)
+                                    .is_some_and(|a| a > config.max_acceleration_mps2)
+                            {
+                                let wanted =
+                                    -o.residual_m.signum() * outside / o.gradient_m_per_rad;
+                                let confidence = chest.confidence.min(arm.confidence);
+                                let limit = config.arm_reacquire_rate_degrees_per_sec.to_radians()
+                                    * dt
+                                    * confidence;
+                                let step = wanted.clamp(-limit, limit);
+                                self.add_optional_yaw(arm_role, 2 + side, step, segments);
+                                diagnostic.applied_degrees = step.to_degrees();
+                                if step != 0.0 {
+                                    "reacquiring_large_residual"
+                                } else {
+                                    "large_residual_hand_or_mounting_ambiguous"
+                                }
+                            } else {
+                                "large_residual_hand_or_mounting_ambiguous"
+                            }
                         } else if outside <= 0.0 {
                             consistent = true;
                             "within_deadband"
@@ -692,18 +736,99 @@ impl TrackingCore {
         foot_role: Role,
         calf_role: Role,
         config: &OptionalHeadingConfig,
-        segments: &mut std::collections::BTreeMap<Role, Segment>,
+        segments: &mut RoleSegments,
         diagnostic: &mut OptionalHeadingDiagnostic,
     ) -> String {
-        // A hold survives only a frame that re-confirms it below: any input
-        // gap, firmware hold or unusable geometry ends it, so a sensor that
-        // returns after a gap never resumes an old reference.
+        // A hold survives only a frame that re-confirms it below: any stale
+        // input, unplanted state, break or unusable geometry ends it, so a
+        // sensor that returns after a dropout never resumes an old reference.
         let previous_hold = self.optional_heading.foot_hold[side].take();
-        let (calf, foot) = (segments[&calf_role], segments[&foot_role]);
-        if !calf.valid || !foot.valid {
+        let (calf, foot) = (segments[calf_role], segments[foot_role]);
+        if !foot.valid {
             return "stale_or_missing_inputs".into();
         }
-        if calf.held || foot.held {
+        // Firmware-held foot: transport confirmed stationary packet suppression
+        // (either already past `stale_after_secs` so `foot.held` is true, or in
+        // the `silence_secs..=stale_after_secs` transition window with an active
+        // firmware-hold lease). Never steer the ankle hinge from held evidence,
+        // but preserve an already-established planted hold while the foot stays
+        // planted and unguarded.
+        if foot.held
+            || (previous_hold.is_some()
+                && !self.sensor_rate_live(foot_role, now)
+                && self.sensor_has_active_hold(foot_role, now))
+        {
+            let suppressed = self.optional_heading.foot_guard[side].set;
+            if config.enable_foot_anchor
+                && !suppressed
+                && self.contact.contacts()[side].planted()
+                && let Some((reference, since)) = previous_hold
+                && now >= since
+                && let Some(heading) = crate::chain::lateral_heading(foot.rotation)
+            {
+                let drift = wrap_angle(reference - heading);
+                if drift.abs() <= config.anchor_break_degrees.to_radians() {
+                    self.optional_heading.foot_hold[side] = Some((reference, since));
+                    if self.optional_heading.filter_active {
+                        diagnostic.anchored = now - since >= config.anchor_settle_secs;
+                        return if diagnostic.anchored {
+                            "anchoring_calf".into()
+                        } else {
+                            "settling_anchor".into()
+                        };
+                    }
+                    return "holding_planted_heading".into();
+                }
+            }
+            return "firmware_held_input_is_not_new_motion_evidence".into();
+        }
+        if !calf.valid {
+            return "stale_or_missing_inputs".into();
+        }
+        // Calf is firmware-held while the foot is freshly measured: skip
+        // ankle-hinge steering, but keep evaluating the foot's own stillness
+        // hold and contact veto independently of calf packet suppression.
+        if calf.held {
+            let suppressed = self.optional_heading.foot_guard[side].set;
+            let anchoring = config.enable_foot_anchor && !suppressed;
+            let speed = foot.angular_velocity.length();
+            if anchoring && speed > config.foot_release_rate_degrees_per_sec.to_radians() {
+                self.contact.force_release(side, now);
+                self.lock_contact.force_release(side, now);
+            }
+            if let Some(heading) = crate::chain::lateral_heading(foot.rotation) {
+                let quiet = anchoring
+                    && self.contact.contacts()[side].planted()
+                    && self.sensor_rate_live(foot_role, now)
+                    && speed < config.anchor_max_rate_degrees_per_sec.to_radians()
+                    && self
+                        .sensor_acceleration(foot_role)
+                        .is_none_or(|a| a < config.anchor_max_acceleration_mps2);
+                if quiet {
+                    match previous_hold {
+                        Some((reference, since)) if now >= since => {
+                            let drift = wrap_angle(reference - heading);
+                            if drift.abs() > config.anchor_break_degrees.to_radians() {
+                                self.optional_heading.foot_hold[side] = Some((heading, now));
+                            } else {
+                                self.optional_heading.foot_hold[side] = Some((reference, since));
+                                self.add_optional_yaw(foot_role, side, drift, segments);
+                                diagnostic.applied_degrees += drift.to_degrees();
+                                if self.optional_heading.filter_active {
+                                    diagnostic.anchored = now - since >= config.anchor_settle_secs;
+                                    return if diagnostic.anchored {
+                                        "anchoring_calf".into()
+                                    } else {
+                                        "settling_anchor".into()
+                                    };
+                                }
+                                return "holding_planted_heading".into();
+                            }
+                        }
+                        _ => self.optional_heading.foot_hold[side] = Some((heading, now)),
+                    }
+                }
+            }
             return "firmware_held_input_is_not_new_motion_evidence".into();
         }
         let Some(observation) = ankle_observation(calf.rotation, foot.rotation) else {

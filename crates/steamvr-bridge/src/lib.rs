@@ -100,9 +100,65 @@ impl Pose {
             Self::invalid()
         }
     }
+    /// Target-frame send-side sanitising: when `apply_angular_velocity` is off,
+    /// the driver ignores angular velocity anyway, so zero it before validating
+    /// so an unused angular-rate spike never drops an otherwise valid pose.
+    pub fn sanitized_for_target(&self, apply_angular_velocity: bool) -> Self {
+        let mut pose = *self;
+        if !apply_angular_velocity {
+            pose.angular_velocity = [0.0; 3];
+        }
+        pose.sanitized()
+    }
 }
 fn bounded_vector(v: &[f32; 3], max: f32) -> bool {
     v.iter().all(|x| x.is_finite()) && v[0] * v[0] + v[1] * v[1] + v[2] * v[2] <= max * max
+}
+
+/// Converts tracking-core quaternion order `[x, y, z, w]` to SteamVR wire order `[w, x, y, z]`.
+pub const fn xyzw_to_wxyz(q: [f32; 4]) -> [f32; 4] {
+    [q[3], q[0], q[1], q[2]]
+}
+
+/// Converts SteamVR wire quaternion order `[w, x, y, z]` to tracking-core order `[x, y, z, w]`.
+pub const fn wxyz_to_xyzw(q: [f32; 4]) -> [f32; 4] {
+    [q[1], q[2], q[3], q[0]]
+}
+
+/// Reports whether a SteamVR raw-from-standing 3x4 transform changed materially
+/// relative to a stable reference.
+pub fn standing_space_changed(previous: &[f32; 12], current: &[f32; 12]) -> bool {
+    previous
+        .iter()
+        .zip(current)
+        .any(|(a, b)| !a.is_finite() || !b.is_finite() || (a - b).abs() > 0.01)
+}
+
+/// Yaw (about +Y) of `standing_new_from_standing_old =
+/// inverse(raw_from_standing_new) * raw_from_standing_old`, when that rotation
+/// is yaw-only within 1 degree.
+/// A fixed raw point has new standing coordinates equal to the old ones rotated
+/// by this angle about +Y. Translation is ignored because body positions are
+/// anchored to the headset.
+pub fn standing_rebase_yaw(previous: &[f32; 12], current: &[f32; 12]) -> Option<f32> {
+    if !valid_transform(previous) || !valid_transform(current) {
+        return None;
+    }
+    let old = |row: usize, col: usize| f64::from(previous[4 * row + col]);
+    let new = |row: usize, col: usize| f64::from(current[4 * row + col]);
+    // Orthonormal 3x3 rotations: relative = R_new^T * R_old.
+    let rel = |i: usize, j: usize| (0..3).map(|k| new(k, i) * old(k, j)).sum::<f64>();
+    // up = relative * (0, 1, 0) = column 1 of relative.
+    let (ux, uy, uz) = (rel(0, 1), rel(1, 1), rel(2, 1));
+    let up_len = (ux * ux + uy * uy + uz * uz).sqrt();
+    if !up_len.is_finite() || up_len <= 0.0 || (uy / up_len) < 1.0_f64.to_radians().cos() {
+        return None;
+    }
+    // forward (-Z) mapped by R_y(yaw) is (-sin yaw, 0, -cos yaw);
+    // relative * (0, 0, -1) = (-rel(0,2), -rel(1,2), -rel(2,2)), so
+    // yaw = atan2(rel(0, 2), rel(2, 2)).
+    let yaw = rel(0, 2).atan2(rel(2, 2)) as f32;
+    yaw.is_finite().then_some(yaw)
 }
 
 /// App-to-driver snapshot, always sent as v2.
@@ -168,12 +224,55 @@ fn read_vector<const N: usize>(bytes: &[u8], at: usize) -> [f32; N] {
     std::array::from_fn(|i| fnumber(bytes, at + i * 4))
 }
 
+struct SliceWriter<'a> {
+    buf: &'a mut [u8],
+    offset: usize,
+}
+impl<'a> SliceWriter<'a> {
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, offset: 0 }
+    }
+    fn put_bytes(&mut self, bytes: &[u8]) {
+        self.buf[self.offset..self.offset + bytes.len()].copy_from_slice(bytes);
+        self.offset += bytes.len();
+    }
+    fn put32(&mut self, value: u32) {
+        self.put_bytes(&value.to_le_bytes());
+    }
+    fn put64(&mut self, value: u64) {
+        self.put_bytes(&value.to_le_bytes());
+    }
+    fn putf(&mut self, value: f32) {
+        self.put32(value.to_bits());
+    }
+    fn put_header(&mut self, magic: &[u8; 4], session: u64, sequence: u64, flags: u32) {
+        self.put_bytes(magic);
+        self.put32(PROTOCOL_VERSION);
+        self.put64(session);
+        self.put64(sequence);
+        self.put32(flags);
+    }
+    fn put_pose(&mut self, pose: &Pose) {
+        self.put32(pose.valid as u32);
+        for x in pose
+            .position
+            .iter()
+            .chain(&pose.rotation)
+            .chain(&pose.linear_velocity)
+            .chain(&pose.angular_velocity)
+        {
+            self.putf(*x);
+        }
+    }
+}
+
 impl Trackers {
-    /// Serializes a complete atomic v2 snapshot, sanitising each pose so the
-    /// driver never rejects the frame because of one bad slot. A non-rigid
-    /// transform or out-of-range pose age sends an identity transform with
-    /// every pose invalid. Validate calibration and freshness before marking any pose valid.
-    pub fn encode(&self) -> Vec<u8> {
+    /// Serializes a complete atomic v2 snapshot directly into `out` with zero
+    /// heap allocations, sanitising each pose so the driver never rejects the
+    /// frame because of one bad slot. A non-rigid transform or out-of-range pose
+    /// age writes an identity transform with every pose invalid. Validate
+    /// calibration and freshness before marking any pose valid.
+    pub fn encode_into(&self, out: &mut [u8; TRACKER_BYTES]) {
         let transform_ok = valid_transform(&self.raw_from_standing);
         let age_ok = self.pose_age_secs.is_finite()
             && (0.0..=MAX_POSE_AGE_SECS).contains(&self.pose_age_secs);
@@ -183,33 +282,37 @@ impl Trackers {
         } else {
             0
         };
-        let mut out = Vec::with_capacity(TRACKER_BYTES);
-        put_header(&mut out, b"CFBP", self.session, self.sequence, flags);
+        let mut w = SliceWriter::new(out);
+        w.put_header(b"CFBP", self.session, self.sequence, flags);
         let transform = if usable {
             self.raw_from_standing
         } else {
             IDENTITY_TRANSFORM
         };
         for x in transform {
-            putf(&mut out, x);
+            w.putf(x);
         }
-        putf(&mut out, if usable { self.pose_age_secs } else { 0.0 });
+        w.putf(if usable { self.pose_age_secs } else { 0.0 });
         for pose in &self.poses {
             let pose = if usable {
-                pose.sanitized()
+                pose.sanitized_for_target(self.apply_angular_velocity)
             } else {
                 Pose::invalid()
             };
-            put_pose(&mut out, &pose);
+            w.put_pose(&pose);
         }
-        debug_assert_eq!(out.len(), TRACKER_BYTES);
-        out
+        debug_assert_eq!(w.offset, TRACKER_BYTES);
+    }
+    /// Serializes a complete atomic v2 snapshot into a newly allocated `Vec<u8>`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = [0u8; TRACKER_BYTES];
+        self.encode_into(&mut out);
+        out.to_vec()
     }
     pub fn send(&self, socket: &UdpSocket) -> io::Result<usize> {
-        socket.send_to(
-            &self.encode(),
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, DRIVER_PORT),
-        )
+        let mut buf = [0u8; TRACKER_BYTES];
+        self.encode_into(&mut buf);
+        socket.send_to(&buf, SocketAddrV4::new(Ipv4Addr::LOCALHOST, DRIVER_PORT))
     }
 }
 impl Anchors {
@@ -474,7 +577,9 @@ impl Bridge {
         Ok(self.state.current(Instant::now()))
     }
     pub fn send_targets(&self, frame: &Trackers) -> io::Result<usize> {
-        self.sender.send_to(&frame.encode(), self.driver)
+        let mut buf = [0u8; TRACKER_BYTES];
+        frame.encode_into(&mut buf);
+        self.sender.send_to(&buf, self.driver)
     }
     pub fn anchors_age(&self) -> Option<Duration> {
         self.state.age(Instant::now())
@@ -919,5 +1024,67 @@ mod tests {
             .unwrap();
         let error = socket.recv_from(&mut [0u8; 16]).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(WSAECONNRESET));
+    }
+
+    #[test]
+    fn quaternion_wire_order_conversions_round_trip() {
+        let xyzw = [0.1, -0.2, 0.3, 0.9];
+        let wxyz = xyzw_to_wxyz(xyzw);
+        assert_eq!(wxyz, [0.9, 0.1, -0.2, 0.3]);
+        assert_eq!(wxyz_to_xyzw(wxyz), xyzw);
+    }
+
+    #[test]
+    fn standing_space_change_and_rebase_yaw_helpers() {
+        let base = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+        let mut tiny = base;
+        tiny[3] = 0.005;
+        assert!(!standing_space_changed(&base, &tiny));
+        let mut shifted = base;
+        shifted[3] = 0.02;
+        assert!(standing_space_changed(&base, &shifted));
+        let mut nan_m = base;
+        nan_m[0] = f32::NAN;
+        assert!(standing_space_changed(&base, &nan_m));
+
+        // Rotate standing space about +Y by `deg`: raw_from_standing_new = R_y(-deg).
+        for deg in [0.0_f32, 30.0, -45.0, 170.0] {
+            let (s, c) = (-deg.to_radians()).sin_cos();
+            let rotated = [c, 0., s, 0.5, 0., 1., 0., -0.1, -s, 0., c, 1.2];
+            let yaw = standing_rebase_yaw(&base, &rotated).unwrap();
+            assert!((yaw.to_degrees() - deg).abs() < 1e-3, "{deg}: {}", yaw.to_degrees());
+        }
+        // Tilt > 1 degree is rejected as not a pure yaw recenter.
+        let (s, c) = 2.0_f32.to_radians().sin_cos();
+        let tilted = [1., 0., 0., 0., 0., c, -s, 0., 0., s, c, 0.];
+        assert_eq!(standing_rebase_yaw(&base, &tilted), None);
+        assert_eq!(standing_rebase_yaw(&base, &nan_m), None);
+    }
+
+    #[test]
+    fn encode_into_matches_encode_and_ignores_unused_angular_velocity_when_flag_off() {
+        let mut frame = fixture_frame();
+        let mut stack = [0u8; TRACKER_BYTES];
+        frame.encode_into(&mut stack);
+        assert_eq!(stack.as_slice(), frame.encode().as_slice());
+
+        // With angular velocity output disabled, an excessive/nonfinite angular
+        // velocity must not drop an otherwise valid pose.
+        frame.apply_angular_velocity = false;
+        frame.poses[0].angular_velocity = [200.0, 0.0, 0.0];
+        frame.poses[2].angular_velocity = [f32::NAN, 0.0, 0.0];
+        frame.encode_into(&mut stack);
+        assert_eq!(number(&stack, 24), 0);
+        assert_eq!(number(&stack, 80), 1);
+        assert_eq!(fnumber(&stack, 80 + 44), 0.0);
+        assert_eq!(number(&stack, 80 + 2 * POSE_BYTES), 1);
+        assert_eq!(fnumber(&stack, 80 + 2 * POSE_BYTES + 44), 0.0);
+
+        // With angular velocity output enabled, excessive angular velocity still
+        // invalidates that slot.
+        frame.apply_angular_velocity = true;
+        frame.encode_into(&mut stack);
+        assert_eq!(number(&stack, 80), 0);
+        assert_eq!(number(&stack, 80 + 2 * POSE_BYTES), 0);
     }
 }

@@ -3,6 +3,9 @@ $root = Split-Path $PSScriptRoot -Parent
 $bundle = Join-Path $root 'dist\ChadFBT'
 $required = @('target\x86_64-pc-windows-msvc\release\chadfbt.exe', 'driver\build\chadfbt-anchors.exe', 'driver\build\openvr_api.dll', 'driver\chadfbt\bin\win64\driver_chadfbt.dll', 'driver\PROTOCOL.md', 'driver\FIRMWARE-TIMING.md')
 foreach ($file in $required) { if (-not (Test-Path -LiteralPath (Join-Path $root $file))) { throw "Missing $file. Run tools\build.ps1 first." } }
+$python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+if (-not $python) { throw 'Python is required to collect third-party license notices (python was not found in PATH).' }
+if (Test-Path -LiteralPath $bundle) { Remove-Item -LiteralPath $bundle -Recurse -Force }
 New-Item -ItemType Directory -Force $bundle | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'target\x86_64-pc-windows-msvc\release\chadfbt.exe') -Destination $bundle -Force
 Copy-Item -LiteralPath (Join-Path $root 'driver\build\chadfbt-anchors.exe') -Destination $bundle -Force
@@ -27,7 +30,7 @@ $metadataPath = Join-Path $root 'local-data\cargo-metadata.json'
 New-Item -ItemType Directory -Force (Split-Path $metadataPath -Parent) | Out-Null
 & $cargo metadata --manifest-path (Join-Path $root 'Cargo.toml') --format-version 1 --filter-platform x86_64-pc-windows-msvc --offline | Set-Content -LiteralPath $metadataPath -Encoding utf8
 if ($LASTEXITCODE -ne 0) { throw 'Dependency metadata could not be generated.' }
-python (Join-Path $PSScriptRoot 'collect-licenses.py') $metadataPath (Join-Path $bundle 'third-party-licenses')
+& $python (Join-Path $PSScriptRoot 'collect-licenses.py') $metadataPath (Join-Path $bundle 'third-party-licenses')
 if ($LASTEXITCODE -ne 0) { throw 'Dependency notice collection failed.' }
 Get-ChildItem -LiteralPath $bundle -File -Recurse | Where-Object { $_.Name -ne 'checksums.json' } | ForEach-Object {
     [pscustomobject]@{ Path = $_.FullName.Substring($bundle.Length + 1); SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }

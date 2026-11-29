@@ -777,12 +777,15 @@ fn recovery_and_undo_compose_with_stance_corrections_exactly() {
     let (before, after, undone) = (&frames[applied - 1].1, &frames[applied].1, &frames[undo].1);
     let c = before.estimator.stance.corrections;
     assert!(max_abs(corrections_degrees(before)) > 2.0, "{c:?}");
-    // Standing still: the filter does not move from before recovery to after undo,
-    // so the comparison below is exact.
-    for (_, frame) in &frames[applied - 2..=undo] {
-        assert_eq!(frame.estimator.stance.corrections, c);
+    // Recovery folds the stance corrections into dynamic `yaw` and resets the
+    // stance filter to zero so a saturated filter regains full correction
+    // headroom; undo restores both `yaw` and the stance corrections exactly.
+    assert_eq!(after.estimator.stance.corrections, [0.0; 6]);
+    for (_, frame) in &frames[applied..undo] {
+        assert_eq!(frame.estimator.stance.corrections, [0.0; 6]);
     }
-    // Recovery keeps the stance corrections and re-initialises the covariance.
+    assert_eq!(undone.estimator.stance.corrections, c);
+    // Recovery re-initialises the covariance.
     for sigma in after.estimator.stance.sigma {
         assert!((sigma.to_degrees() - 2.0).abs() < 1.0e-3, "{sigma}");
     }
