@@ -127,6 +127,35 @@ pub struct EstimatorSettings {
     pub leg_ik: bool,
     /// Ask the driver to forward angular velocity to SteamVR (frame unverified).
     pub angular_velocity_output: bool,
+    /// Foot lock tolerance: multiplier, from the leg IK defaults, of how far
+    /// the body model may disagree with a planted foot before the lock lets
+    /// go (`lock_break_m` and `anchor_pair_break_m`). A tuning preference, not
+    /// a validated accuracy setting. Valid range
+    /// [`EstimatorSettings::FOOT_LOCK_TOLERANCE_RANGE`].
+    pub foot_lock_tolerance: f32,
+    /// Foot planting: multiplier of how readily the foot lock's contact gate
+    /// (`lock_contact`, from `ContactConfig::foot_lock`) judges a foot planted
+    /// and keeps it so. The stance heading filter's gate is never changed. A
+    /// tuning preference, not a validated accuracy setting. Valid range
+    /// [`EstimatorSettings::FOOT_PLANT_STICKINESS_RANGE`].
+    pub foot_plant_stickiness: f32,
+    /// Optional foot IMUs: ankle-hinge heading correction toward the shin and
+    /// the plausibility guard (`optional_heading.enable_foot`). Experimental;
+    /// does nothing without a foot tracker.
+    pub foot_heading: bool,
+    /// Planted-foot heading hold: a planted, non-turning foot IMU becomes the
+    /// heading reference of its shin inside the stance heading filter, plus
+    /// the contact veto (`optional_heading.enable_foot_anchor`). Needs
+    /// `foot_heading`, the stance heading filter and a live headset.
+    pub foot_anchor: bool,
+    /// Optional upper-arm IMUs: heading correction from the hand/controller
+    /// anchor (`optional_heading.enable_arm`). Needs hand tracking.
+    pub arm_heading: bool,
+}
+
+impl EstimatorSettings {
+    pub const FOOT_LOCK_TOLERANCE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
+    pub const FOOT_PLANT_STICKINESS_RANGE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 }
 
 impl Default for EstimatorSettings {
@@ -139,6 +168,12 @@ impl Default for EstimatorSettings {
             stance_heading: true,
             leg_ik: true,
             angular_velocity_output: false,
+            foot_lock_tolerance: 1.0,
+            foot_plant_stickiness: 1.0,
+            // On: they act only on assigned optional trackers.
+            foot_heading: true,
+            foot_anchor: true,
+            arm_heading: true,
         }
     }
 }

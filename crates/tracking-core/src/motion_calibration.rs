@@ -54,8 +54,34 @@ const MAX_POSITION_M: f32 = 10_000.0;
 
 /// `+1` when the top of the bone tips FORWARD in every instructed movement
 /// (chest, hip, calves) and `−1` when it tips BACKWARD (thighs).
+///
+/// Optional roles have their own instructed movements, which the held skiing
+/// pose does not contain: a foot hangs toes-down during a knee lift (the top of
+/// the foot tips forward, `+1`) and an upper arm is raised forward while the
+/// torso stays upright (its shoulder end tips backward, `−1`).
 pub fn tip_sign(role: Role) -> Option<f32> {
-    ski_pitch_sign(role).map(|sign| -sign)
+    match role {
+        Role::LeftFoot | Role::RightFoot => Some(1.0),
+        Role::LeftUpperArm | Role::RightUpperArm => Some(-1.0),
+        _ => ski_pitch_sign(role).map(|sign| -sign),
+    }
+}
+
+/// Optional roles a movement calibration can solve next to the six core ones.
+/// They never block the core solve: see [`MotionCalibrationStatus::optional_segments`].
+pub const OPTIONAL_ROLES: [Role; 4] = [
+    Role::LeftFoot,
+    Role::RightFoot,
+    Role::LeftUpperArm,
+    Role::RightUpperArm,
+];
+
+fn optional_index(role: Role) -> Option<usize> {
+    OPTIONAL_ROLES.iter().position(|r| *r == role)
+}
+
+fn is_upper_arm(role: Role) -> bool {
+    matches!(role, Role::LeftUpperArm | Role::RightUpperArm)
 }
 
 /// Which absolute forward reference the solve uses.
@@ -141,6 +167,19 @@ pub struct MotionCalibrationConfig {
     pub headset_min_evidence_secs: f64,
     pub headset_chest_max_skew_secs: f64,
     pub reference: MotionReference,
+    /// Upper-arm samples count only while the chest is tilted less than this
+    /// from neutral: an arm held against a bowing torso tips the opposite way
+    /// to a raised arm and would cancel or invert the forward sign.
+    pub arm_max_chest_tilt_degrees: f32,
+    /// Foot left/right swap guard: while a foot is tilted beyond
+    /// `min_evidence_tilt_degrees`, the time (sample weight) during which the
+    /// same-side and the other-side thigh were tilted beyond this from
+    /// neutral (fresh thigh sample) is accumulated. A foot that moved with the
+    /// other thigh for at least `foot_swap_min_secs` and `foot_swap_ratio`
+    /// times as long as with its own is blocked as a suspected swap.
+    pub foot_swap_thigh_lift_degrees: f32,
+    pub foot_swap_min_secs: f64,
+    pub foot_swap_ratio: f32,
 }
 
 impl Default for MotionCalibrationConfig {
@@ -189,6 +228,10 @@ impl Default for MotionCalibrationConfig {
             headset_min_evidence_secs: 0.3,
             headset_chest_max_skew_secs: 0.1,
             reference: MotionReference::Fused,
+            arm_max_chest_tilt_degrees: 10.0,
+            foot_swap_thigh_lift_degrees: 20.0,
+            foot_swap_min_secs: 0.3,
+            foot_swap_ratio: 3.0,
         }
     }
 }
@@ -303,6 +346,21 @@ impl MotionCalibrationConfig {
         check(
             secs(self.headset_chest_max_skew_secs),
             "headset_chest_max_skew_secs",
+        )?;
+        check(
+            angle(self.arm_max_chest_tilt_degrees),
+            "arm_max_chest_tilt_degrees",
+        )?;
+        check(
+            angle(self.foot_swap_thigh_lift_degrees) && self.foot_swap_thigh_lift_degrees < 90.0,
+            "foot_swap_thigh_lift_degrees",
+        )?;
+        check(secs(self.foot_swap_min_secs), "foot_swap_min_secs")?;
+        check(
+            self.foot_swap_ratio.is_finite()
+                && self.foot_swap_ratio > 1.0
+                && self.foot_swap_ratio <= 1000.0,
+            "foot_swap_ratio",
         )
     }
 }
@@ -354,6 +412,8 @@ pub enum MotionGate {
     KneeUnchecked,
     BodyTurn,
     Reference,
+    /// An optional tracker moves with the other side of the body.
+    SuspectedSwap,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -476,10 +536,25 @@ pub struct MotionCalibrationStatus {
     /// Latched common-mode rotation of all tip lines (positive = left turn).
     pub body_turn_degrees: Option<f32>,
     pub retained_snapshots: usize,
+    /// Optional (foot, upper-arm) segments registered for this session, with
+    /// the same per-segment gates. They are not part of `ready`: the six core
+    /// segments solve without them, and an optional segment that is not ready
+    /// is simply left out of the solution.
+    #[serde(default)]
+    pub optional_segments: Vec<MotionSegmentStatus>,
+}
+
+impl MotionCalibrationStatus {
+    /// Every registered optional segment is ready (true when there are none).
+    pub fn optional_ready(&self) -> bool {
+        self.optional_segments.iter().all(|segment| segment.ready)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct MotionCalibrationSolution {
+    /// Alignments of the optional roles that were registered and ready.
+    pub optional_alignments: Vec<(Role, ForwardAlignment)>,
     /// One alignment per role in [`Role::CORE`] order.
     pub alignments: [ForwardAlignment; SEGMENTS],
     pub reference: MotionReference,
@@ -774,6 +849,11 @@ struct Session {
     last_snapshot_at: Option<f64>,
     headset: Option<HeadsetState>,
     turn_degrees: Option<f64>,
+    /// Registered optional segments in [`OPTIONAL_ROLES`] order.
+    optional: [Option<(Quat, SegmentState)>; 4],
+    /// Per foot (`[left, right]`): seconds of tilted-foot evidence during
+    /// which the `[same-side, other-side]` thigh was lifted.
+    foot_thigh_secs: [[f64; 2]; 2],
 }
 
 /// Incremental motion calibrator. See the module documentation.
@@ -878,8 +958,58 @@ impl MotionCalibrator {
             last_snapshot_at: None,
             headset,
             turn_degrees: None,
+            optional: [None, None, None, None],
+            foot_thigh_secs: [[0.0; 2]; 2],
         });
         Ok(())
+    }
+
+    /// Registers an optional role ([`OPTIONAL_ROLES`]) for the active session
+    /// with its neutral-pose sensor quaternion, captured with the core ones.
+    /// Its samples then go to [`Self::observe_optional`]. Nothing about it
+    /// can block or change the core solve.
+    pub fn add_optional(&mut self, role: Role, neutral: Quat) -> Result<(), CoreError> {
+        let session = self
+            .session
+            .as_mut()
+            .ok_or_else(|| CoreError("Begin motion calibration first".into()))?;
+        let index = optional_index(role).ok_or_else(|| {
+            CoreError(format!(
+                "{role:?} is not an optional motion-calibration role"
+            ))
+        })?;
+        let neutral = unit(neutral)
+            .ok_or_else(|| CoreError(format!("Invalid neutral orientation for {role:?}")))?;
+        session.optional[index] = Some((neutral, SegmentState::new(neutral)));
+        if index < 2 {
+            session.foot_thigh_secs[index] = [0.0; 2];
+        }
+        Ok(())
+    }
+
+    /// Feeds one measured quaternion of a registered optional role.
+    pub fn observe_optional(
+        &mut self,
+        role: Role,
+        at_secs: f64,
+        orientation: Quat,
+    ) -> SampleOutcome {
+        let Self { config, session } = self;
+        let Some(session) = session.as_mut() else {
+            return rejected(RejectReason::NotActive);
+        };
+        let Some(index) = optional_index(role).filter(|i| session.optional[*i].is_some()) else {
+            return rejected(RejectReason::InvalidRole);
+        };
+        let outcome = session.observe_optional(config, index, at_secs, orientation);
+        if let Some((_, segment)) = session.optional[index].as_mut() {
+            if matches!(outcome, SampleOutcome::Rejected { .. }) {
+                segment.rejected = segment.rejected.saturating_add(1);
+            } else {
+                segment.accepted = segment.accepted.saturating_add(1);
+            }
+        }
+        outcome
     }
 
     /// Discards the session and all evidence.
@@ -986,13 +1116,14 @@ impl MotionCalibrator {
             axis_vertical_degrees: 0.0,
             model_residual_degrees: 0.0,
         }; SEGMENTS];
-        for i in 0..SEGMENTS {
-            let role = Role::CORE[i];
-            let sensor_heading = evaluation.sensor_headings[i]
-                .ok_or_else(|| CoreError(format!("{role:?} has no forward direction")))?;
+        let solve_one = |role: Role,
+                         neutral: Quat,
+                         segment: &SegmentState,
+                         status: &MotionSegmentStatus,
+                         sensor_heading: f64|
+         -> Result<ForwardAlignment, CoreError> {
             let psi = wrap(heading - sensor_heading) as f32;
             let alignment = Quat::from_rotation_y(psi);
-            let neutral = session.neutral[i];
             let mounting = ((alignment * neutral).conjugate() * reference_rotation).normalize();
             let check = (alignment * neutral * mounting).normalize();
             if !mounting.is_finite()
@@ -1003,20 +1134,49 @@ impl MotionCalibrator {
                     "{role:?} motion calibration is numerically unstable"
                 )));
             }
-            let segment = &session.segments[i];
             let tilt_rms = (segment.tilt_squared / segment.moment_weight.max(1.0e-12)).sqrt();
             let twist_rms = (segment.twist_squared / segment.moment_weight.max(1.0e-12)).sqrt();
-            let status = &evaluation.status.segments[i];
-            alignments[i] = ForwardAlignment {
+            Ok(ForwardAlignment {
                 heading_alignment_radians: psi,
                 mounting_xyzw: mounting.to_array(),
                 excitation_degrees: status.max_tilt_degrees,
                 // Equivalent rotation-axis elevation: RMS twist versus RMS tilt.
                 axis_vertical_degrees: degrees32(twist_rms.atan2(tilt_rms)).unwrap_or(0.0),
                 model_residual_degrees: status.residual_degrees.unwrap_or(0.0),
+            })
+        };
+        for i in 0..SEGMENTS {
+            let role = Role::CORE[i];
+            let sensor_heading = evaluation.sensor_headings[i]
+                .ok_or_else(|| CoreError(format!("{role:?} has no forward direction")))?;
+            alignments[i] = solve_one(
+                role,
+                session.neutral[i],
+                &session.segments[i],
+                &evaluation.status.segments[i],
+                sensor_heading,
+            )?;
+        }
+        // A ready optional segment that fails numerically is left out; it
+        // must not fail the core solve.
+        let mut optional_alignments = Vec::new();
+        for status in &evaluation.status.optional_segments {
+            let Some(index) = optional_index(status.role) else {
+                continue;
             };
+            let (Some((neutral, segment)), Some(sensor_heading)) = (
+                &session.optional[index],
+                evaluation.optional_headings[index],
+            ) else {
+                continue;
+            };
+            if let Ok(alignment) = solve_one(status.role, *neutral, segment, status, sensor_heading)
+            {
+                optional_alignments.push((status.role, alignment));
+            }
         }
         Ok(MotionCalibrationSolution {
+            optional_alignments,
             alignments,
             reference: evaluation.reference_used,
             reference_heading_radians: heading as f32,
@@ -1028,6 +1188,69 @@ impl MotionCalibrator {
 
 fn rejected(reason: RejectReason) -> SampleOutcome {
     SampleOutcome::Rejected { reason }
+}
+
+/// Feeds one time-checked sample to a segment. A sample tilted less than
+/// `min_counted_tilt` (radians; infinite for never) keeps the stream's timing
+/// but adds no tilt, excitation or line evidence. Returns the outcome and
+/// whether a line-history entry was due.
+fn observe_segment(
+    config: &MotionCalibrationConfig,
+    segment: &mut SegmentState,
+    newest_at: &mut Option<f64>,
+    at: f64,
+    orientation: Quat,
+    min_counted_tilt: f64,
+) -> (SampleOutcome, bool) {
+    let Some(q) = unit(orientation) else {
+        return (rejected(RejectReason::NonFinite), false);
+    };
+    if segment.last_at.is_some_and(|last| at <= last) {
+        return (rejected(RejectReason::OutOfOrder), false);
+    }
+    let delta = (q * segment.neutral_inverse).normalize();
+    let tip = delta * Vec3::Y;
+    if !delta.is_finite() || !tip.is_finite() {
+        return (rejected(RejectReason::NonFinite), false);
+    }
+    let previous = segment.last_at.replace(at);
+    *newest_at = Some(newest_at.map_or(at, |newest| newest.max(at)));
+    segment.latest = Some((at, delta));
+    let tilt = f64::from(tip.y).clamp(-1.0, 1.0).acos();
+    let counts = tilt >= min_counted_tilt;
+    if counts {
+        segment.max_tilt = segment.max_tilt.max(tilt);
+    }
+    let outcome = match previous {
+        None => {
+            segment.block_started_at = at;
+            SampleOutcome::Accepted { evidence: false }
+        }
+        Some(last) if at - last > config.max_gap_secs => {
+            segment.gaps = segment.gaps.saturating_add(1);
+            segment.block_started_at = at;
+            segment.block_parity ^= 1;
+            SampleOutcome::ResumedAfterGap
+        }
+        Some(last) => {
+            let w = (at - last).min(config.max_sample_weight_secs);
+            let evidence = counts && segment.accumulate(config, at, delta, tip, tilt, w);
+            SampleOutcome::Accepted { evidence }
+        }
+    };
+    let history_tick = segment
+        .last_history_at
+        .is_none_or(|t| at - t >= HISTORY_INTERVAL_SECS);
+    if history_tick {
+        segment.last_history_at = Some(at);
+        if let Some(fit) = segment.main.fit() {
+            segment.history.push_back((at, fit.angle));
+            while segment.history.len() > HISTORY_CAPACITY {
+                segment.history.pop_front();
+            }
+        }
+    }
+    (outcome, history_tick)
 }
 
 impl Session {
@@ -1057,54 +1280,92 @@ impl Session {
         if let Err(reason) = self.check_time(config, at) {
             return rejected(reason);
         }
-        let Some(q) = unit(orientation) else {
-            return rejected(RejectReason::NonFinite);
-        };
-        let segment = &mut self.segments[index];
-        if segment.last_at.is_some_and(|last| at <= last) {
-            return rejected(RejectReason::OutOfOrder);
+        let (outcome, history_tick) = observe_segment(
+            config,
+            &mut self.segments[index],
+            &mut self.newest_at,
+            at,
+            orientation,
+            0.0,
+        );
+        if matches!(outcome, SampleOutcome::Rejected { .. }) {
+            return outcome;
         }
-        let delta = (q * segment.neutral_inverse).normalize();
-        let tip = delta * Vec3::Y;
-        if !delta.is_finite() || !tip.is_finite() {
-            return rejected(RejectReason::NonFinite);
-        }
-        let previous = segment.last_at.replace(at);
-        self.newest_at = Some(self.newest_at.map_or(at, |newest| newest.max(at)));
-        segment.latest = Some((at, delta));
-        let tilt = f64::from(tip.y).clamp(-1.0, 1.0).acos();
-        segment.max_tilt = segment.max_tilt.max(tilt);
-        let outcome = match previous {
-            None => {
-                segment.block_started_at = at;
-                SampleOutcome::Accepted { evidence: false }
-            }
-            Some(last) if at - last > config.max_gap_secs => {
-                segment.gaps = segment.gaps.saturating_add(1);
-                segment.block_started_at = at;
-                segment.block_parity ^= 1;
-                SampleOutcome::ResumedAfterGap
-            }
-            Some(last) => {
-                let w = (at - last).min(config.max_sample_weight_secs);
-                let evidence = segment.accumulate(config, at, delta, tip, tilt, w);
-                SampleOutcome::Accepted { evidence }
-            }
-        };
-        if segment
-            .last_history_at
-            .is_none_or(|t| at - t >= HISTORY_INTERVAL_SECS)
-        {
-            segment.last_history_at = Some(at);
-            if let Some(fit) = segment.main.fit() {
-                segment.history.push_back((at, fit.angle));
-                while segment.history.len() > HISTORY_CAPACITY {
-                    segment.history.pop_front();
-                }
-            }
+        if history_tick {
             self.check_turn(config);
         }
         self.maybe_snapshot(config, at);
+        outcome
+    }
+
+    /// An optional segment shares the per-segment accumulation but takes no
+    /// part in the body-turn detector or the knee snapshots.
+    fn observe_optional(
+        &mut self,
+        config: &MotionCalibrationConfig,
+        index: usize,
+        at: f64,
+        orientation: Quat,
+    ) -> SampleOutcome {
+        if let Err(reason) = self.check_time(config, at) {
+            return rejected(reason);
+        }
+        // Upper arms: evidence only while a fresh chest sample is near neutral,
+        // and only for an arm tilted beyond the chest by the evidence threshold,
+        // so an arm held rigidly against a slightly bowed torso never counts.
+        let min_counted_tilt = if is_upper_arm(OPTIONAL_ROLES[index]) {
+            self.segments[CHEST]
+                .latest
+                .map(|(t, delta)| (t, f64::from((delta * Vec3::Y).y).clamp(-1.0, 1.0).acos()))
+                .filter(|(t, tilt)| {
+                    (at - t).abs() <= config.stale_after_secs
+                        && *tilt <= f64::from(config.arm_max_chest_tilt_degrees).to_radians()
+                })
+                .map_or(f64::INFINITY, |(_, tilt)| {
+                    tilt + f64::from(config.min_evidence_tilt_degrees).to_radians()
+                })
+        } else {
+            0.0
+        };
+        // Feet: which thighs are lifted now (fresh samples only), for the
+        // left/right swap guard.
+        let lift = f64::from(config.foot_swap_thigh_lift_degrees).to_radians();
+        let thigh_lifted = |leg: usize| {
+            self.segments[THIGH[leg]].latest.is_some_and(|(t, delta)| {
+                (at - t).abs() <= config.stale_after_secs
+                    && f64::from((delta * Vec3::Y).y).clamp(-1.0, 1.0).acos() > lift
+            })
+        };
+        let lifted = [thigh_lifted(0), thigh_lifted(1)];
+        let Some((_, segment)) = self.optional[index].as_mut() else {
+            return rejected(RejectReason::InvalidRole);
+        };
+        let previous = segment.last_at;
+        let outcome = observe_segment(
+            config,
+            segment,
+            &mut self.newest_at,
+            at,
+            orientation,
+            min_counted_tilt,
+        )
+        .0;
+        if index < 2
+            && matches!(outcome, SampleOutcome::Accepted { .. })
+            && let (Some(last), Some((_, delta))) = (previous, segment.latest)
+        {
+            let w = (at - last).min(config.max_sample_weight_secs);
+            let tilt = f64::from((delta * Vec3::Y).y).clamp(-1.0, 1.0).acos();
+            if w > 0.0 && tilt >= f64::from(config.min_evidence_tilt_degrees).to_radians() {
+                let [same, other] = &mut self.foot_thigh_secs[index];
+                if lifted[index] {
+                    *same += w;
+                }
+                if lifted[1 - index] {
+                    *other += w;
+                }
+            }
+        }
         outcome
     }
 
@@ -1282,6 +1543,8 @@ struct KneeMetrics {
 struct Evaluation {
     status: MotionCalibrationStatus,
     sensor_headings: [Option<f64>; SEGMENTS],
+    /// Per [`OPTIONAL_ROLES`] index; set only for ready optional segments.
+    optional_headings: [Option<f64>; 4],
     reference_heading: Option<f64>,
     reference_used: MotionReference,
 }
@@ -1329,6 +1592,7 @@ fn inactive_status(reference: MotionReference) -> MotionCalibrationStatus {
         headset: None,
         body_turn_degrees: None,
         retained_snapshots: 0,
+        optional_segments: Vec::new(),
     }
 }
 
@@ -1536,8 +1800,178 @@ fn hint(role: Role) -> &'static str {
         Role::Chest => "bow forward from the hips",
         Role::Hip => "tip the pelvis forward: push the hips back as in a squat or bow",
         Role::LeftThigh | Role::RightThigh => "lift each knee forward or squat deeper",
+        Role::LeftFoot | Role::RightFoot => {
+            "lift each knee and let the foot hang with the toes pointing down"
+        }
+        Role::LeftUpperArm | Role::RightUpperArm => {
+            "stand upright and raise both arms straight forward"
+        }
         _ => "bend the knees forward over the toes (squat or skiing pose)",
     }
+}
+
+/// One segment's status from its gates, and its body-forward heading in the
+/// sensor's world frame when the line and its sign are known.
+#[allow(clippy::too_many_arguments)]
+fn segment_status(
+    config: &MotionCalibrationConfig,
+    role: Role,
+    segment: &SegmentState,
+    eval: &SegmentEval,
+    sign: Option<f64>,
+    sign_evidence: SignEvidence,
+    mut extra_blockers: Vec<MotionBlocker>,
+    reference_heading: Option<f64>,
+) -> (MotionSegmentStatus, Option<f64>) {
+    let mut list = Vec::new();
+    let fresh = eval
+        .silence
+        .is_some_and(|silence| silence <= config.ready_max_silence_secs);
+    if segment.last_at.is_none() {
+        list.push(MotionBlocker {
+            gate: MotionGate::NoData,
+            message: format!("{role:?}: no sensor samples since neutral"),
+        });
+    } else if !fresh {
+        list.push(MotionBlocker {
+            gate: MotionGate::Stale,
+            message: format!(
+                "{role:?}: no fresh sensor data for {:.1} s",
+                eval.silence.unwrap_or(0.0)
+            ),
+        });
+    }
+    if !eval.excitation_ok {
+        list.push(MotionBlocker {
+            gate: MotionGate::Excitation,
+            message: format!(
+                "{role:?}: tilted {:.0}° (needs {:.0}°) and {:.1} s beyond {:.0}° (needs {:.1} s); {}",
+                segment.max_tilt.to_degrees(),
+                config.min_peak_tilt_degrees,
+                segment.tilted_secs,
+                config.tilted_threshold_degrees,
+                config.min_tilted_secs,
+                hint(role)
+            ),
+        });
+    }
+    let planarity = eval.fit.map(|f| f.planarity());
+    let mut passed = 0;
+    if eval.planarity_ok {
+        passed += 1;
+    } else {
+        list.push(MotionBlocker {
+            gate: MotionGate::Planarity,
+            message: match planarity {
+                Some(p) => format!(
+                    "{role:?}: not a clean forward/backward bend (planarity {p:.2}, max {:.2}); \
+                     avoid sideways or circular movement",
+                    config.max_planarity
+                ),
+                None => format!("{role:?}: no tilt evidence yet; {}", hint(role)),
+            },
+        });
+    }
+    if sign.is_some() {
+        passed += 1;
+    } else if eval.fit.is_some() {
+        list.push(MotionBlocker {
+            gate: MotionGate::OneSidedness,
+            message: format!(
+                "{role:?}: forward/backward sign undetermined (one-sidedness {:.2} < {:.2}): \
+                 the movement went both ways; use squats, a bow or knee lifts instead of \
+                 walking or swinging",
+                eval.fit.map_or(0.0, |f| f.one_sidedness),
+                config.min_one_sidedness
+            ),
+        });
+    }
+    if eval.repeatability_ok {
+        passed += 1;
+    } else if eval.fit.is_some() {
+        list.push(MotionBlocker {
+            gate: MotionGate::Repeatability,
+            message: match eval.repeatability {
+                Some(r) => format!(
+                    "{role:?}: repetitions disagree by {:.1}° (max {:.0}°); repeat the same \
+                     movement steadily",
+                    r.to_degrees(),
+                    config.max_repeatability_degrees
+                ),
+                None => format!("{role:?}: needs more repetitions to check consistency"),
+            },
+        });
+    }
+    if eval.residual_ok {
+        passed += 1;
+    } else if let Some(residual) = eval.residual {
+        list.push(MotionBlocker {
+            gate: MotionGate::ModelResidual,
+            message: format!(
+                "{role:?}: {:.1}° RMS sideways tilt (max {:.0}°); keep the movement \
+                 forward/backward",
+                residual.to_degrees(),
+                config.max_residual_degrees
+            ),
+        });
+    }
+    if eval.stability_ok {
+        passed += 1;
+    } else if eval.fit.is_some() {
+        list.push(MotionBlocker {
+            gate: MotionGate::Stability,
+            message: match eval.stability {
+                Some(s) => format!(
+                    "{role:?}: estimate still changing ({:.1}° in the last second, max {:.0}°); \
+                     keep going",
+                    s.to_degrees(),
+                    config.max_stability_degrees
+                ),
+                None => format!("{role:?}: estimate needs another second of movement"),
+            },
+        });
+    }
+    list.append(&mut extra_blockers);
+    let sensor_heading = match (eval.fit, sign) {
+        (Some(fit), Some(sign)) => Some(forward_heading(fit.angle, sign)).filter(|h| h.is_finite()),
+        _ => None,
+    };
+    let ready = list.is_empty() && sensor_heading.is_some();
+    let progress = if ready {
+        1.0
+    } else if !eval.excitation_ok {
+        0.5 * eval.excitation_fraction
+    } else {
+        (0.5 + 0.1 * f64::from(passed)).min(0.95)
+    };
+    let moment = segment.moment_weight.max(1.0e-12);
+    let status = MotionSegmentStatus {
+        role,
+        progress: finite32(progress).unwrap_or(0.0),
+        ready,
+        blockers: list,
+        max_tilt_degrees: degrees32(segment.max_tilt).unwrap_or(0.0),
+        tilted_secs: finite32(segment.tilted_secs).unwrap_or(0.0),
+        evidence_secs: finite32(segment.main.weight).unwrap_or(0.0),
+        planarity: planarity.and_then(finite32),
+        one_sidedness: eval.fit.and_then(|f| finite32(f.one_sidedness)),
+        sign: sign_evidence,
+        repeatability_degrees: eval.repeatability.and_then(degrees32),
+        residual_degrees: eval.residual.and_then(degrees32),
+        stability_degrees: eval.stability.and_then(degrees32),
+        twist_rms_degrees: (segment.moment_weight > 0.0)
+            .then(|| degrees32((segment.twist_squared / moment).sqrt()))
+            .flatten(),
+        sensor_forward_heading_radians: sensor_heading.and_then(finite32),
+        heading_alignment_radians: match (reference_heading, sensor_heading) {
+            (Some(h), Some(s)) => finite32(wrap(h - s)),
+            _ => None,
+        },
+        accepted_samples: segment.accepted,
+        rejected_samples: segment.rejected,
+        gaps: segment.gaps,
+    };
+    (status, sensor_heading)
 }
 
 fn evaluate(
@@ -1832,159 +2266,75 @@ fn evaluate(
     let mut segments = Vec::with_capacity(SEGMENTS);
     let mut sensor_headings = [None; SEGMENTS];
     for i in 0..SEGMENTS {
-        let role = Role::CORE[i];
-        let segment = &session.segments[i];
-        let eval = &evals[i];
-        let mut list = Vec::new();
-        let fresh = eval
-            .silence
-            .is_some_and(|silence| silence <= config.ready_max_silence_secs);
-        if segment.last_at.is_none() {
-            list.push(MotionBlocker {
-                gate: MotionGate::NoData,
-                message: format!("{role:?}: no sensor samples since neutral"),
-            });
-        } else if !fresh {
-            list.push(MotionBlocker {
-                gate: MotionGate::Stale,
-                message: format!(
-                    "{role:?}: no fresh sensor data for {:.1} s",
-                    eval.silence.unwrap_or(0.0)
-                ),
-            });
-        }
-        if !eval.excitation_ok {
-            list.push(MotionBlocker {
-                gate: MotionGate::Excitation,
-                message: format!(
-                    "{role:?}: tilted {:.0}° (needs {:.0}°) and {:.1} s beyond {:.0}° (needs {:.1} s); {}",
-                    segment.max_tilt.to_degrees(),
-                    config.min_peak_tilt_degrees,
-                    segment.tilted_secs,
-                    config.tilted_threshold_degrees,
-                    config.min_tilted_secs,
-                    hint(role)
-                ),
-            });
-        }
-        let planarity = eval.fit.map(|f| f.planarity());
-        let mut passed = 0;
-        if eval.planarity_ok {
-            passed += 1;
-        } else {
-            list.push(MotionBlocker {
-                gate: MotionGate::Planarity,
-                message: match planarity {
-                    Some(p) => format!(
-                        "{role:?}: not a clean forward/backward bend (planarity {p:.2}, max {:.2}); \
-                         avoid sideways or circular movement",
-                        config.max_planarity
-                    ),
-                    None => format!("{role:?}: no tilt evidence yet; {}", hint(role)),
-                },
-            });
-        }
-        if signs[i].is_some() {
-            passed += 1;
-        } else if eval.fit.is_some() {
-            list.push(MotionBlocker {
-                gate: MotionGate::OneSidedness,
-                message: format!(
-                    "{role:?}: forward/backward sign undetermined (one-sidedness {:.2} < {:.2}): \
-                     the movement went both ways; use squats, a bow or knee lifts instead of \
-                     walking or swinging",
-                    eval.fit.map_or(0.0, |f| f.one_sidedness),
-                    config.min_one_sidedness
-                ),
-            });
-        }
-        if eval.repeatability_ok {
-            passed += 1;
-        } else if eval.fit.is_some() {
-            list.push(MotionBlocker {
-                gate: MotionGate::Repeatability,
-                message: match eval.repeatability {
-                    Some(r) => format!(
-                        "{role:?}: repetitions disagree by {:.1}° (max {:.0}°); repeat the same \
-                         movement steadily",
-                        r.to_degrees(),
-                        config.max_repeatability_degrees
-                    ),
-                    None => format!("{role:?}: needs more repetitions to check consistency"),
-                },
-            });
-        }
-        if eval.residual_ok {
-            passed += 1;
-        } else if let Some(residual) = eval.residual {
-            list.push(MotionBlocker {
-                gate: MotionGate::ModelResidual,
-                message: format!(
-                    "{role:?}: {:.1}° RMS sideways tilt (max {:.0}°); keep the movement \
-                     forward/backward",
-                    residual.to_degrees(),
-                    config.max_residual_degrees
-                ),
-            });
-        }
-        if eval.stability_ok {
-            passed += 1;
-        } else if eval.fit.is_some() {
-            list.push(MotionBlocker {
-                gate: MotionGate::Stability,
-                message: match eval.stability {
-                    Some(s) => format!(
-                        "{role:?}: estimate still changing ({:.1}° in the last second, max {:.0}°); \
-                         keep going",
-                        s.to_degrees(),
-                        config.max_stability_degrees
-                    ),
-                    None => format!("{role:?}: estimate needs another second of movement"),
-                },
-            });
-        }
-        list.append(&mut extra_blockers[i]);
-        let sensor_heading = match (eval.fit, signs[i]) {
-            (Some(fit), Some(sign)) => {
-                Some(forward_heading(fit.angle, sign)).filter(|h| h.is_finite())
-            }
-            _ => None,
-        };
+        let (status, sensor_heading) = segment_status(
+            config,
+            Role::CORE[i],
+            &session.segments[i],
+            &evals[i],
+            signs[i],
+            sign_evidence[i],
+            std::mem::take(&mut extra_blockers[i]),
+            reference_heading,
+        );
         sensor_headings[i] = sensor_heading;
-        let ready = list.is_empty() && sensor_heading.is_some();
-        let progress = if ready {
-            1.0
-        } else if !eval.excitation_ok {
-            0.5 * eval.excitation_fraction
-        } else {
-            (0.5 + 0.1 * f64::from(passed)).min(0.95)
+        segments.push(status);
+    }
+    // Optional segments: one-sided sign only (no joint rule), never blocking.
+    let mut optional_segments = Vec::new();
+    let mut optional_headings = [None; 4];
+    let mut swapped_feet = false;
+    for (index, slot) in session.optional.iter().enumerate() {
+        let Some((_, segment)) = slot else { continue };
+        let role = OPTIONAL_ROLES[index];
+        // A foot that tilted while the OTHER thigh was lifted, clearly more
+        // than with its own, is on the other foot: never certify it.
+        let mut foot_blockers = Vec::new();
+        if index < 2 {
+            let [same, other] = session.foot_thigh_secs[index];
+            if other >= config.foot_swap_min_secs
+                && other >= f64::from(config.foot_swap_ratio) * same
+            {
+                swapped_feet = true;
+                foot_blockers.push(MotionBlocker {
+                    gate: MotionGate::SuspectedSwap,
+                    message: format!(
+                        "{role:?}: tilted for {other:.1} s while the opposite knee was lifted and \
+                         {same:.1} s with its own; the left and right foot trackers may be \
+                         swapped. Check the foot assignments"
+                    ),
+                });
+            }
+        }
+        let eval = evaluate_segment(config, session, segment);
+        let role_sign = f64::from(tip_sign(role).unwrap_or(1.0));
+        let (sign, evidence) = match (eval.fit.is_some(), eval.one_sided_sign) {
+            (true, Some(direction)) => {
+                let sign = role_sign * direction;
+                (Some(sign), SignEvidence::OneSided { sign: sign as f32 })
+            }
+            (true, None) => (None, SignEvidence::Undetermined),
+            (false, _) => (None, SignEvidence::Unknown),
         };
-        let moment = segment.moment_weight.max(1.0e-12);
-        segments.push(MotionSegmentStatus {
+        let (status, sensor_heading) = segment_status(
+            config,
             role,
-            progress: finite32(progress).unwrap_or(0.0),
-            ready,
-            blockers: list,
-            max_tilt_degrees: degrees32(segment.max_tilt).unwrap_or(0.0),
-            tilted_secs: finite32(segment.tilted_secs).unwrap_or(0.0),
-            evidence_secs: finite32(segment.main.weight).unwrap_or(0.0),
-            planarity: planarity.and_then(finite32),
-            one_sidedness: eval.fit.and_then(|f| finite32(f.one_sidedness)),
-            sign: sign_evidence[i],
-            repeatability_degrees: eval.repeatability.and_then(degrees32),
-            residual_degrees: eval.residual.and_then(degrees32),
-            stability_degrees: eval.stability.and_then(degrees32),
-            twist_rms_degrees: (segment.moment_weight > 0.0)
-                .then(|| degrees32((segment.twist_squared / moment).sqrt()))
-                .flatten(),
-            sensor_forward_heading_radians: sensor_heading.and_then(finite32),
-            heading_alignment_radians: match (reference_heading, sensor_heading) {
-                (Some(h), Some(s)) => finite32(wrap(h - s)),
-                _ => None,
-            },
-            accepted_samples: segment.accepted,
-            rejected_samples: segment.rejected,
-            gaps: segment.gaps,
+            segment,
+            &eval,
+            sign,
+            evidence,
+            foot_blockers,
+            reference_heading,
+        );
+        optional_headings[index] = sensor_heading.filter(|_| status.ready);
+        optional_segments.push(status);
+    }
+    if swapped_feet {
+        warnings.push(MotionWarning {
+            kind: MotionWarningKind::SuspectedLeftRightSwap,
+            roles: vec![Role::LeftFoot, Role::RightFoot],
+            message: "A foot tracker moved with the opposite knee: the left and right foot \
+                      trackers may be swapped; swapped feet are not calibrated"
+                .into(),
         });
     }
     let ready = blockers.is_empty() && segments.iter().all(|s| s.ready);
@@ -2002,8 +2352,10 @@ fn evaluate(
             headset,
             body_turn_degrees: session.turn_degrees.and_then(finite32),
             retained_snapshots: session.snapshots.len(),
+            optional_segments,
         },
         sensor_headings,
+        optional_headings,
         reference_heading,
         reference_used,
     }

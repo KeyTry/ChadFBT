@@ -12,6 +12,12 @@
 //! for up to 30 s. A finish attempt is authorized only once the runtime has
 //! reported "ready" continuously for 0.5 s and at least 3 s of the movement
 //! phase have passed, so one hasty squat cannot end it.
+//!
+//! Optional (foot, upper-arm) segments, when the runtime reports any, extend
+//! the movement window to 45 s and delay the finish until they are ready too.
+//! They can never fail the request: from one second before the deadline a
+//! core-ready calibration (same 0.5 s hold) finishes without them. With six
+//! trackers the runtime reports none and the timing above is unchanged.
 
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +31,12 @@ pub const MOVE_WINDOW_SECS: f64 = 30.0;
 pub const MOVE_MIN_SECS: f64 = 3.0;
 /// The calibration must report ready continuously for this long.
 pub const MOVE_READY_HOLD_SECS: f64 = 0.5;
+/// Upper bound of the movement phase once optional segments are registered:
+/// room for the extra foot and arm movements after the core ones.
+pub const MOVE_WINDOW_OPTIONAL_SECS: f64 = 45.0;
+/// With optional segments still not ready, a core-ready calibration finishes
+/// anyway from this long before the deadline (ten 10 Hz samples of margin).
+pub const MOVE_OPTIONAL_LAST_CALL_SECS: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,7 +93,11 @@ pub struct CalibrationRequestController {
     last_observed_at: Option<f64>,
     flow: Flow,
     move_started_at: Option<f64>,
+    /// Core and every optional segment ready since.
     ready_since: Option<f64>,
+    /// Core ready since (optional segments ignored).
+    core_ready_since: Option<f64>,
+    optional_registered: bool,
 }
 
 impl CalibrationRequestController {
@@ -127,27 +143,75 @@ impl CalibrationRequestController {
     /// runtime) and returns permission for one synchronous finish attempt.
     /// `blocking` is the latest human-readable list of blockers, kept for the
     /// timeout message.
+    /// The runtime always calls [`Self::observe_motion_with_optional`]; this
+    /// six-tracker form pins the original timing in tests.
+    #[cfg(test)]
     pub fn observe_motion(&mut self, now: f64, ready: bool, blocking: Option<String>) -> bool {
+        self.observe_motion_with_optional(now, ready, None, blocking)
+    }
+
+    /// As [`Self::observe_motion`], with `optional_ready` = whether every
+    /// registered optional segment is ready (`None`: none registered). The
+    /// first `Some` extends the window to [`MOVE_WINDOW_OPTIONAL_SECS`]. A
+    /// finish is authorized once core and optional readiness held together
+    /// for the usual hold, or, within [`MOVE_OPTIONAL_LAST_CALL_SECS`] of the
+    /// deadline, once the core alone held: optional segments never fail it.
+    pub fn observe_motion_with_optional(
+        &mut self,
+        now: f64,
+        core_ready: bool,
+        optional_ready: Option<bool>,
+        blocking: Option<String>,
+    ) -> bool {
         if !self.advance(now)
             || self.phase != CalibrationRequestPhase::Moving
             || self.attempt_pending
         {
             return false;
         }
-        if !ready {
+        if optional_ready.is_some() && !self.optional_registered {
+            self.register_optional();
+        }
+        let all_ready = core_ready && optional_ready.unwrap_or(true);
+        if !all_ready && let Some(blocking) = blocking.filter(|b| !b.trim().is_empty()) {
+            self.last_blocking_reason = Some(blocking);
+        }
+        if !core_ready {
             self.ready_since = None;
-            if let Some(blocking) = blocking.filter(|b| !b.trim().is_empty()) {
-                self.last_blocking_reason = Some(blocking);
-            }
+            self.core_ready_since = None;
             return false;
         }
-        let since = *self.ready_since.get_or_insert(now);
+        let core_since = *self.core_ready_since.get_or_insert(now);
+        if all_ready {
+            self.ready_since.get_or_insert(now);
+        } else {
+            self.ready_since = None;
+        }
         let moved = self.move_started_at.map_or(0.0, |start| now - start);
-        if now - since >= MOVE_READY_HOLD_SECS && moved >= MOVE_MIN_SECS {
+        let held = |since: f64| now - since >= MOVE_READY_HOLD_SECS;
+        let last_call = self
+            .deadline_at
+            .is_some_and(|deadline| now >= deadline - MOVE_OPTIONAL_LAST_CALL_SECS);
+        if moved >= MOVE_MIN_SECS
+            && (self.ready_since.is_some_and(held) || (last_call && held(core_since)))
+        {
             self.attempt_pending = true;
             return true;
         }
         false
+    }
+
+    /// Lengthens the movement window once for the optional segments; never
+    /// shortens it.
+    fn register_optional(&mut self) {
+        self.optional_registered = true;
+        let Some(start) = self.move_started_at else {
+            return;
+        };
+        let extended = start + MOVE_WINDOW_OPTIONAL_SECS;
+        if extended.is_finite() && self.deadline_at.is_some_and(|deadline| extended > deadline) {
+            self.deadline_at = Some(extended);
+        }
     }
 
     /// Completes the finish attempt authorized by `observe_motion`. A failure
@@ -167,6 +231,7 @@ impl CalibrationRequestController {
             ),
             Err(reason) => {
                 self.ready_since = None;
+                self.core_ready_since = None;
                 if !reason.trim().is_empty() {
                     self.last_blocking_reason = Some(reason);
                 }
@@ -197,6 +262,8 @@ impl CalibrationRequestController {
         self.message = "Move now: bow forward once, then lift each knee twice (or do two slow squats). Keep facing the same direction.".into();
         self.move_started_at = Some(start);
         self.ready_since = None;
+        self.core_ready_since = None;
+        self.optional_registered = false;
         self.deadline_at = Some(deadline);
         self.next_attempt_at = None;
         self.attempt_pending = false;
@@ -221,6 +288,8 @@ impl CalibrationRequestController {
         self.last_blocking_reason = None;
         self.move_started_at = None;
         self.ready_since = None;
+        self.core_ready_since = None;
+        self.optional_registered = false;
         if !self.accept_clock(now) {
             return;
         }
@@ -357,12 +426,16 @@ impl CalibrationRequestController {
             }
         }
         if self.deadline_at.is_some_and(|deadline| now >= deadline) {
+            let window = self
+                .move_started_at
+                .zip(self.deadline_at)
+                .map_or(MOVE_WINDOW_SECS, |(start, deadline)| deadline - start);
             let message = match (self.phase, self.last_blocking_reason.as_deref()) {
                 (CalibrationRequestPhase::Moving, Some(reason)) => format!(
-                    "Movement calibration did not finish within {MOVE_WINDOW_SECS:.0} s. Still blocking: {reason}"
+                    "Movement calibration did not finish within {window:.0} s. Still blocking: {reason}"
                 ),
                 (CalibrationRequestPhase::Moving, None) => format!(
-                    "Movement calibration did not finish within {MOVE_WINDOW_SECS:.0} s."
+                    "Movement calibration did not finish within {window:.0} s."
                 ),
                 (_, Some(reason)) => {
                     format!("Calibration timed out. Last blocked reason: {reason}")
@@ -410,6 +483,7 @@ impl CalibrationRequestController {
         self.next_attempt_at = None;
         self.attempt_pending = false;
         self.ready_since = None;
+        self.core_ready_since = None;
     }
 }
 
@@ -492,6 +566,139 @@ mod tests {
             request.motion_finish_result(at, Ok(()));
             assert_eq!(request.view(at).phase, CalibrationRequestPhase::Cancelled);
         }
+    }
+
+    /// Drives one movement request from `Moving` at 3.0 s, sampling at 10 Hz,
+    /// and returns the first authorized finish time (or `None` at timeout).
+    fn first_finish(
+        sample: impl Fn(f64) -> (bool, Option<bool>),
+        legacy_api: bool,
+    ) -> (Option<f64>, CalibrationRequestController) {
+        let mut request = CalibrationRequestController::default();
+        request.start_motion(0.0);
+        assert!(request.poll(3.0));
+        request.attempt_result(3.0, Ok(()));
+        for k in 0..=600 {
+            // Exact tenths, so the half-second hold lands on a sample.
+            let at = 3.0 + f64::from(k) / 10.0;
+            let (core, optional) = sample(at);
+            let authorized = if legacy_api {
+                assert!(optional.is_none());
+                request.observe_motion(at, core, (!core).then(|| "Hip: tilt further".into()))
+            } else {
+                request.observe_motion_with_optional(
+                    at,
+                    core,
+                    optional,
+                    (!core || optional == Some(false)).then(|| "Left foot (optional): x".into()),
+                )
+            };
+            if authorized {
+                return (Some(at), request);
+            }
+        }
+        (None, request)
+    }
+
+    #[test]
+    fn six_tracker_timing_is_unchanged_by_the_optional_api() {
+        // Core ready from 5 s: both entry points authorize at the same instant
+        // and the window stays 30 s.
+        let core = |at: f64| (at >= 5.0 - 1e-9, None);
+        let (legacy, mut legacy_request) = first_finish(core, true);
+        let (new, _) = first_finish(core, false);
+        assert_eq!(legacy, new);
+        assert!((legacy.unwrap() - 6.0).abs() < 1e-6, "{legacy:?}");
+        // Never ready: the 30 s deadline still fails exactly as before.
+        let (never, mut request) = first_finish(|_| (false, None), false);
+        assert_eq!(never, None);
+        let view = request.view(100.0);
+        assert_eq!(view.phase, CalibrationRequestPhase::TimedOut);
+        assert!(view.message.contains("within 30 s"), "{}", view.message);
+        assert!(view.message.contains("Hip") || view.message.contains("Left foot"));
+        // The window as seen at the start of the movement phase.
+        let mut fresh = CalibrationRequestController::default();
+        fresh.start_motion(0.0);
+        assert!(fresh.poll(3.0));
+        fresh.attempt_result(3.0, Ok(()));
+        assert!(!fresh.observe_motion_with_optional(3.0, false, None, None));
+        assert!((fresh.view(3.0).seconds_remaining - MOVE_WINDOW_SECS).abs() < 1e-9);
+        legacy_request.motion_finish_result(6.0, Ok(()));
+        assert_eq!(
+            legacy_request.view(6.0).phase,
+            CalibrationRequestPhase::Captured
+        );
+    }
+
+    #[test]
+    fn optional_segments_extend_the_window_and_delay_the_finish_until_ready() {
+        let mut request = CalibrationRequestController::default();
+        request.start_motion(0.0);
+        assert!(request.poll(3.0));
+        request.attempt_result(3.0, Ok(()));
+        assert!(!request.observe_motion_with_optional(3.0, false, Some(false), None));
+        assert!((request.view(3.0).seconds_remaining - MOVE_WINDOW_OPTIONAL_SECS).abs() < 1e-9);
+        // Core ready at 5 s, optional at 12 s: finish after the 0.5 s hold.
+        let sample = |at: f64| (at >= 5.0 - 1e-9, Some(at >= 12.0 - 1e-9));
+        let (finish, mut request) = first_finish(sample, false);
+        assert!((finish.unwrap() - 12.5).abs() < 1e-6, "{finish:?}");
+        request.motion_finish_result(12.5, Ok(()));
+        assert_eq!(request.view(12.5).phase, CalibrationRequestPhase::Captured);
+        // Optional readiness alone never authorizes a finish.
+        let (none, _) = first_finish(|_| (false, Some(true)), false);
+        assert_eq!(none, None);
+    }
+
+    #[test]
+    fn optional_not_ready_at_the_deadline_still_finishes_with_the_core() {
+        let sample = |at: f64| (at >= 5.0 - 1e-9, Some(false));
+        let (finish, mut request) = first_finish(sample, false);
+        let deadline = 3.0 + MOVE_WINDOW_OPTIONAL_SECS;
+        let at = finish.expect("core-ready calibration must finish");
+        assert!(
+            at >= deadline - MOVE_OPTIONAL_LAST_CALL_SECS - 1e-6 && at < deadline,
+            "{at}"
+        );
+        request.motion_finish_result(at, Ok(()));
+        assert_eq!(request.view(at).phase, CalibrationRequestPhase::Captured);
+        // The last call still needs the core to hold ready for 0.5 s before
+        // the deadline.
+        let late = |at: f64| (at >= 47.0 - 1e-9, Some(false));
+        let (finish, _) = first_finish(late, false);
+        assert!((finish.unwrap() - 47.5).abs() < 1e-6, "{finish:?}");
+        let too_late = |at: f64| (at >= 47.6 - 1e-9, Some(false));
+        let (finish, mut request) = first_finish(too_late, false);
+        assert_eq!(finish, None);
+        assert_eq!(request.view(48.0).phase, CalibrationRequestPhase::TimedOut);
+    }
+
+    #[test]
+    fn core_not_ready_at_the_extended_deadline_fails_as_before() {
+        let (finish, mut request) = first_finish(|_| (false, Some(true)), false);
+        assert_eq!(finish, None);
+        let view = request.view(100.0);
+        assert_eq!(view.phase, CalibrationRequestPhase::TimedOut);
+        assert!(
+            view.message
+                .starts_with("Movement calibration did not finish within 45 s")
+        );
+        // A core blocker that flickers right before the deadline also fails.
+        let flicker = |at: f64| {
+            (
+                at >= 5.0 && ((at * 10.0).round() as i64) % 4 != 0,
+                Some(false),
+            )
+        };
+        let (finish, _) = first_finish(flicker, false);
+        assert_eq!(finish, None);
+        // Cancel still works while optional segments are pending.
+        let mut request = CalibrationRequestController::default();
+        request.start_motion(0.0);
+        assert!(request.poll(3.0));
+        request.attempt_result(3.0, Ok(()));
+        assert!(!request.observe_motion_with_optional(10.0, true, Some(false), None));
+        request.cancel(11.0, "user cancelled");
+        assert_eq!(request.view(11.0).phase, CalibrationRequestPhase::Cancelled);
     }
 
     #[test]

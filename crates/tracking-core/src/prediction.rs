@@ -28,7 +28,11 @@ pub struct AngularRateConfig {
     pub smoothing_tau_secs: f64,
     /// No sample for longer than this means "still": zero rate, no extrapolation.
     pub silence_secs: f64,
-    /// Upper bound of `now - t_last + lead` used for extrapolation.
+    /// Upper bound of the sample age (`now - t_last`) over which the rate is
+    /// trusted for extrapolation. A prediction lead is added on top of the
+    /// capped age (it is bounded separately by
+    /// `EstimatorConfig::MAX_PREDICTION_LEAD_SECS`), so a led orientation keeps
+    /// advancing smoothly through the whole sample interval.
     pub max_extrapolation_secs: f64,
     /// Not in the spec: a raw rate above this is a glitch or discontinuity (the
     /// BMI-class gyros used saturate near 35 rad/s); the rate restarts.
@@ -182,6 +186,13 @@ impl AngularRateEstimator {
         (self.rate_valid && now.is_finite() && age <= self.config.silence_secs).then_some((at, q))
     }
 
+    /// A rate estimate from two usable samples exists and is not silent. When
+    /// false, [`Self::angular_velocity`] is zero for lack of evidence, not
+    /// because the sensor is still.
+    pub fn has_live_rate(&self, now: f64) -> bool {
+        self.live(now).is_some()
+    }
+
     /// Angular velocity (rad/s, reference frame). Zero without two usable samples
     /// or when the last sample is older than the silence cutoff.
     pub fn angular_velocity(&self, now: f64) -> Vec3 {
@@ -191,9 +202,12 @@ impl AngularRateEstimator {
         }
     }
 
-    /// The last orientation advanced by `Ï‰Â·min(now - t_last + lead, max)`.
+    /// The last orientation advanced by `ω·(min(now − t_last, max_extrapolation_secs) + lead)`.
     /// `None` before the first valid sample; the last orientation unchanged when
-    /// silent or without a rate. Negative ages and leads count as zero.
+    /// silent (no sample for `silence_secs`) or without a rate. Negative ages and
+    /// leads count as zero. Before 2026-11-17 the cap applied to `age + lead`,
+    /// which froze a led orientation for the rest of each sample interval and
+    /// then jumped at the next sample.
     pub fn extrapolate(&self, now: f64, lead_secs: f64) -> Option<Quat> {
         let (at, q) = self.last?;
         let Some(_) = self.live(now) else {
@@ -204,7 +218,7 @@ impl AngularRateEstimator {
         } else {
             0.0
         };
-        let horizon = ((now - at).max(0.0) + lead).min(self.config.max_extrapolation_secs);
+        let horizon = (now - at).max(0.0).min(self.config.max_extrapolation_secs) + lead;
         let advanced = (DQuat::from_scaled_axis(self.omega * horizon) * q).normalize();
         Some(if advanced.is_finite() {
             advanced.as_quat()

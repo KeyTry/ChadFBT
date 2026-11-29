@@ -432,6 +432,9 @@ fn analyze(mut reader: impl BufRead) -> io::Result<AnalysisReport> {
             | Record::UndoManualMount { at, .. }
             | Record::ResetManualMount { at, .. } => Some(("manual_mount", true, false, at)),
             Record::Clear { at } => Some(("clear", true, false, at)),
+            // One optional role lost or re-acquires its heading; the core
+            // calibration is kept.
+            Record::OptionalRestart { at, .. } => Some(("optional_restart", true, false, at)),
             Record::Rebase { at, .. } => Some(("standing_space_rebase", true, false, at)),
             // May be followed by an automatic rebase decided from the headset poses.
             Record::TrackingSpaceEvent { at, .. } => {

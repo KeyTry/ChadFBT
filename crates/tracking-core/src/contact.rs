@@ -78,6 +78,52 @@ impl Default for ContactConfig {
     }
 }
 
+impl ContactConfig {
+    /// The foot-lock gate (`EstimatorConfig::lock_contact`), added 2026-11-17 at
+    /// the user's request that feet lift off more easily and be judged planted
+    /// less eagerly: about 0.7× the default thresholds and 1/0.7 on the dwell.
+    /// The default stays the stance-heading evidence gate. A pinned, visible
+    /// foot and a dragged pelvis make a false or late-released plant directly
+    /// visible, while the heading filter is statistically gated and benefits
+    /// from more evidence. Synthetic regressions and one replay only; worn
+    /// validation pending.
+    pub fn foot_lock() -> Self {
+        Self {
+            enter_speed_mps: 0.14,
+            enter_height_m: 0.045,
+            enter_yaw_rate_dps: 28.0,
+            settle_secs: 0.110,
+            exit_speed_mps: 0.32,
+            exit_height_m: 0.07,
+            exit_yaw_rate_dps: 65.0,
+            exit_vertical_speed_mps: 0.10,
+            max_planted_yaw_degrees: 11.0,
+            ..Self::default()
+        }
+    }
+
+    /// The same gate made `stickiness` times as ready to plant and hold a
+    /// foot: the entry and exit thresholds (speed, height, yaw rate, vertical
+    /// speed, planted yaw budget) times `stickiness`, the settling dwell divided
+    /// by it. Everything else is unchanged. Enter-below-exit ordering is kept
+    /// for any positive factor.
+    pub fn with_stickiness(self, stickiness: f32) -> Self {
+        let k = stickiness;
+        Self {
+            enter_speed_mps: self.enter_speed_mps * k,
+            enter_height_m: self.enter_height_m * k,
+            enter_yaw_rate_dps: self.enter_yaw_rate_dps * k,
+            settle_secs: self.settle_secs / k,
+            exit_speed_mps: self.exit_speed_mps * k,
+            exit_height_m: self.exit_height_m * k,
+            exit_yaw_rate_dps: self.exit_yaw_rate_dps * k,
+            exit_vertical_speed_mps: self.exit_vertical_speed_mps * k,
+            max_planted_yaw_degrees: self.max_planted_yaw_degrees * k,
+            ..self
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactPhase {

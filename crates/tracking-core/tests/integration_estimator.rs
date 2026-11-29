@@ -1139,7 +1139,7 @@ fn identical_runs_produce_identical_frames() {
 fn estimator_configuration_loads_old_files_and_rejects_invalid_layers() {
     let mut value = serde_json::to_value(TrackingConfig::default()).unwrap();
     let estimator = value["estimator"].as_object_mut().unwrap();
-    for key in ["contact", "stance", "leg_ik"] {
+    for key in ["contact", "lock_contact", "stance", "leg_ik"] {
         assert!(estimator.remove(key).is_some(), "{key}");
     }
     estimator.insert(
@@ -1148,6 +1148,12 @@ fn estimator_configuration_loads_old_files_and_rejects_invalid_layers() {
     );
     let config: TrackingConfig = serde_json::from_value(value).unwrap();
     assert_eq!(config.estimator.contact, Default::default());
+    // Without the foot-lock gate (added 2026-11-17) the lock gets its defaults,
+    // not the stance-evidence gate.
+    assert_eq!(
+        config.estimator.lock_contact,
+        tracking_core::contact::ContactConfig::foot_lock()
+    );
     assert_eq!(config.estimator.leg_ik, Default::default());
     assert!(!config.estimator.stance.enable_pelvis_prior);
     assert!(config.estimator.stance.enable_knee_prior);
@@ -1161,15 +1167,21 @@ fn estimator_configuration_loads_old_files_and_rejects_invalid_layers() {
         serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
     assert_eq!(round_trip, status);
 
-    let invalid: [fn(&mut EstimatorConfig); 8] = [
+    let invalid: [fn(&mut EstimatorConfig); 14] = [
         |e| e.contact.exit_speed_mps = 0.1,
         |e| e.contact.max_gap_secs = 0.0,
+        |e| e.lock_contact.exit_speed_mps = 0.1,
+        |e| e.lock_contact.settle_secs = f32::NAN,
         |e| e.stance.hmd_sigma_m = 0.0,
         |e| e.stance.initial_sigma_degrees = 50.0,
         |e| e.stance.outlier_release_count = 0,
         |e| e.stance.knee_prior.min_flexion_degrees = 130.0,
         |e| e.leg_ik.root_gain = 1.5,
         |e| e.leg_ik.lock_break_m = -0.01,
+        |e| e.leg_ik.root_max_double_m = -0.01,
+        |e| e.leg_ik.root_max_double_m = f32::NAN,
+        |e| e.leg_ik.anchor_pair_break_m = -0.01,
+        |e| e.leg_ik.anchor_pair_break_m = f32::INFINITY,
     ];
     for (k, change) in invalid.iter().enumerate() {
         let mut config = TrackingConfig::default();
@@ -1293,4 +1305,175 @@ fn legacy_knee_correction_is_superseded_and_lifecycle_events_reset_the_filter() 
     core.set_assignments(assignments).unwrap();
     let frame = step(&mut core, &next(3));
     assert_eq!(frame.estimator.stance.corrections, [0.0; 6]);
+}
+
+// ---------------------------------------------------------------------------
+// Prediction lead: published sensor orientations only (2026-11-17).
+
+/// Rotation angle between two quaternions, accurate for small angles (the
+/// `acos` of a dot product loses about a milliradian near zero in f32).
+fn small_angle(a: Quat, b: Quat) -> f32 {
+    let d = (a * b.inverse()).normalize();
+    2.0 * Vec3::new(d.x, d.y, d.z).length().atan2(d.w.abs())
+}
+
+/// Prediction on with the given lead; stance filter and leg IK on.
+fn led_config(lead_secs: f32) -> TrackingConfig {
+    let mut config = config(true, true);
+    config.estimator.enable_prediction = true;
+    config.estimator.prediction_lead_secs = lead_secs;
+    config
+}
+
+/// The frame as JSON with every target orientation removed.
+fn without_target_orientations(frame: &TrackingFrame) -> serde_json::Value {
+    let mut value = serde_json::to_value(frame).unwrap();
+    for target in value["targets"].as_array_mut().unwrap() {
+        target.as_object_mut().unwrap().remove("orientation_xyzw");
+    }
+    value
+}
+
+const MEASURED_TARGETS: [TargetRole; 4] = [
+    TargetRole::Chest,
+    TargetRole::Waist,
+    TargetRole::LeftKnee,
+    TargetRole::RightKnee,
+];
+
+#[test]
+fn the_prediction_lead_advances_only_published_sensor_orientations() {
+    // A walk and squats: the same inputs solved with no lead and with the
+    // largest lead. Joints, target positions, both contact gates, the stance
+    // filter, leg IK, segments and every other output must be identical; only
+    // the measured targets' orientations advance, each by its own rate × lead.
+    let lead = EstimatorConfig::MAX_PREDICTION_LEAD_SECS;
+    let mut unled = calibrated(led_config(0.0));
+    let mut led = calibrated(led_config(lead));
+    let script = vec![Motion::stand(1.0), Motion::walk(6), Motion::squats(2)];
+    let (mut advanced, mut planted) = (0, 0);
+    for input in inputs(script, leg_error(5.0)).iter() {
+        let a = step(&mut unled, input);
+        let b = step(&mut led, input);
+        assert_finite(&b);
+        assert_eq!(
+            without_target_orientations(&a),
+            without_target_orientations(&b),
+            "t {}",
+            input.t
+        );
+        planted += a
+            .estimator
+            .lock_contacts
+            .iter()
+            .filter(|c| c.planted())
+            .count();
+        // An un-instrumented foot's inferred orientation is never led.
+        for role in [TargetRole::LeftFoot, TargetRole::RightFoot] {
+            assert_eq!(
+                target(&a, role).orientation_xyzw,
+                target(&b, role).orientation_xyzw,
+                "t {} {role:?}",
+                input.t
+            );
+        }
+        for role in MEASURED_TARGETS {
+            let (x, y) = (target(&a, role), target(&b, role));
+            let omega = Vec3::from_array(x.angular_velocity);
+            let (q0, q1) = (
+                Quat::from_array(x.orientation_xyzw),
+                Quat::from_array(y.orientation_xyzw),
+            );
+            // Samples arrive at the solve time here (age 0): the led rotation
+            // is the published one advanced by the standing-space rate × lead.
+            let expected = (Quat::from_scaled_axis(omega * lead) * q0).normalize();
+            assert!(
+                small_angle(q1, expected) < 1.0e-4,
+                "t {} {role:?}: {} rad off the rate × lead advance",
+                input.t,
+                small_angle(q1, expected)
+            );
+            let magnitude = omega.length() * lead;
+            assert!(
+                (small_angle(q0, q1) - magnitude).abs() < 1.0e-4 + 0.01 * magnitude,
+                "t {} {role:?}",
+                input.t
+            );
+            if magnitude > 0.005 {
+                advanced += 1;
+            }
+        }
+    }
+    println!(
+        "prediction lead: {advanced} measured-target frames advanced, {planted} lock-planted foot frames"
+    );
+    assert!(advanced > 100, "{advanced}");
+    assert!(planted > 100, "{planted}");
+}
+
+#[test]
+fn silent_held_or_unhealthy_sensors_get_no_lead() {
+    let lead = EstimatorConfig::MAX_PREDICTION_LEAD_SECS;
+    let mut unled = calibrated(led_config(0.0));
+    let mut led = calibrated(led_config(lead));
+    let silent = 3.0..3.3;
+    let held = 4.0..4.6;
+    let unhealthy = 5.0..5.3;
+    let mut last_measured: Option<(f64, Quat)> = None;
+    let mut last_fed = 0.0_f64;
+    let (mut checked_silent, mut checked_held, mut checked_unhealthy) = (0, 0, 0);
+    for input in inputs(scenarios::walk_laps(1), leg_error(0.0)).iter() {
+        let skip =
+            silent.contains(&input.t) || held.contains(&input.t) || unhealthy.contains(&input.t);
+        for core in [&mut unled, &mut led] {
+            feed_sensors(core, input, skip.then_some(Role::LeftThigh));
+            if held.contains(&input.t) {
+                let (measured_at, body) = last_measured.unwrap();
+                core.ingest(SensorSample {
+                    provenance: SensorProvenance::FirmwareHeld {
+                        firmware: "0.7.2".into(),
+                        observed_at_secs: input.at,
+                        last_transport_at_secs: input.at,
+                        continuity_since_secs: measured_at,
+                        sensor_status_healthy: true,
+                        sequence_contiguous: true,
+                    },
+                    ..sample(Role::LeftThigh, measured_at, body)
+                })
+                .unwrap();
+            }
+            if unhealthy.contains(&input.t) {
+                core.mark_sensor_unhealthy(&id(Role::LeftThigh));
+            }
+        }
+        if !skip {
+            last_measured = Some((input.at, input.measured[2]));
+            last_fed = input.at;
+        }
+        let head = anchors(input.at, input.head_position, input.head_rotation);
+        let (a, b) = (unled.solve(input.at, &head), led.solve(input.at, &head));
+        assert_finite(&b);
+        let same = target(&a, TargetRole::LeftKnee).orientation_xyzw
+            == target(&b, TargetRole::LeftKnee).orientation_xyzw;
+        // Silent: once the last sample is older than the 60 ms silence cutoff.
+        if silent.contains(&input.t) && input.at - last_fed > 0.065 {
+            assert!(same, "silent t {}", input.t);
+            checked_silent += 1;
+        }
+        // Held: the last measured sample stays fresh (and its rate live) for
+        // the first 60 ms, as for any late sample; after that no lead, and
+        // past the 250 ms freshness the orientation is the firmware hold.
+        if held.contains(&input.t) && input.at - last_fed > 0.065 {
+            assert!(same, "held t {}", input.t);
+            if input.at - last_fed > 0.26 {
+                assert!(segment(&b, Role::LeftThigh).uses_firmware_hold);
+                checked_held += 1;
+            }
+        }
+        if unhealthy.contains(&input.t) {
+            assert!(same, "unhealthy t {}", input.t);
+            checked_unhealthy += 1;
+        }
+    }
+    assert!(checked_silent > 10 && checked_held > 10 && checked_unhealthy > 10);
 }

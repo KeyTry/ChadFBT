@@ -33,6 +33,7 @@ fn chair(at_secs: f64, clearance: f32, torso_tilt: f32) -> LegIkInput {
         calf_rotations: [Quat::IDENTITY; 2],
         measured_foot_rotations: [None; 2],
         planted: [true; 2],
+        pinned: [true; 2],
         neck_to_chest_m: d.neck_to_chest_m,
         chest_to_hip_m: d.chest_to_hip_m,
         hip_width_m: d.hip_width_m,
@@ -268,6 +269,7 @@ fn slow_abduction(torso_tilt: f32) -> (f32, f32, bool) {
     for frame in 0..=500 {
         let mut pose = pose_at(frame);
         pose.planted = [0, 1].map(|s| frame >= unplanted_until[s]);
+        pose.pinned = pose.planted;
         let out = solver.solve(&pose);
         assert_bone_lengths(&out, &pose, "abduction");
         for s in 0..2 {
@@ -278,6 +280,12 @@ fn slow_abduction(torso_tilt: f32) -> (f32, f32, bool) {
         }
         last = (out.ankles[0] - pose.ankles[0]).length();
         worst = worst.max(last);
+        // The still right foot keeps its lock (the pair rule releases the
+        // moving one, which disagrees with the head-down chain).
+        assert!(
+            !out.release_requests[1],
+            "frame {frame}: the still foot was released"
+        );
         // The other leg did not move and the pelvis is not dragged far by it.
         assert!((out.ankles[1] - pose.ankles[1]).length() < 0.08);
     }
@@ -293,11 +301,17 @@ fn slowly_abducting_a_locked_leg_while_supine_does_not_hold_the_foot_to_a_stale_
         "supine abduction: ankle ends {last:.4} m from FK, worst {worst:.4} m, broke {broke}"
     );
     assert!(broke, "a 22 cm slide must break a 7 cm lock");
-    // The pelvis takes root_gain/2 = 30 % of one foot's error, so the lock
-    // breaks when the anchor is 7 cm/0.7 = 10 cm from FK: the most the
-    // published foot can trail. Where it ends depends on where the last
-    // re-plant fell; here 4 cm, creeping on toward the 1 cm deadzone.
-    assert!(worst < 0.07 / 0.7 + 0.005, "ankle trailed FK by {worst} m");
+    // The pelvis takes root_gain/2 = 50 % of one foot's error (the mean of the
+    // two anchors' errors, gain 1). The still right foot's anchor agrees with
+    // FK, so the anchors disagree by the moving foot's whole error, and the
+    // pair rule releases the moving foot alone once that exceeds
+    // `anchor_pair_break_m` (10 cm): the most the published foot can trail,
+    // here 10.1 cm. (Former 60 % low-passed gain: under 10.5 cm, ending at
+    // about 4 cm; gain 1 without the pair rule: 14 cm, ending at 5.7 cm.)
+    // Where it ends depends on where the last re-plant fell, creeping on
+    // toward the 1 cm deadzone: here 3.9 cm.
+    let pair = LegIkConfig::default().anchor_pair_break_m;
+    assert!(worst < pair + 0.005, "ankle trailed FK by {worst} m");
     assert!(last < 0.05, "ankle ends {last} m from FK");
     // What a bow's slack would do to the same legs (the limits a supine torso
     // got while every tilt counted): a torso tilted 90° forward widens the lock
@@ -670,10 +684,18 @@ fn small_transverse_residuals_do_not_create_a_discontinuous_straight_leg_bend() 
 
 /// Largest knee rise above its hip joint over 30 frames after the whole FK
 /// skeleton steps `push` meters toward feet that were locked with both legs
-/// straight and level, with the given knee flexion slack.
-fn flat_leg_push(hip_height: f32, torso_tilt: f32, root: bool, slack: f32, push: f32) -> f32 {
+/// straight and level, with the given knee flexion slack and root-correction
+/// gain (`None`: root correction off).
+fn flat_leg_push(
+    hip_height: f32,
+    torso_tilt: f32,
+    root: Option<f32>,
+    slack: f32,
+    push: f32,
+) -> f32 {
     let mut solver = LegIkSolver::new(LegIkConfig {
-        root_correction_enabled: root,
+        root_correction_enabled: root.is_some(),
+        root_gain: root.unwrap_or(1.0),
         knee_flex_slack_rad: slack,
         ..LegIkConfig::default()
     });
@@ -687,7 +709,7 @@ fn flat_leg_push(hip_height: f32, torso_tilt: f32, root: bool, slack: f32, push:
             Vec3::NEG_Z * push,
         );
         let out = solver.solve(&pose);
-        let context = format!("height {hip_height} root {root} slack {slack} push {push}");
+        let context = format!("height {hip_height} root {root:?} slack {slack} push {push}");
         assert_bone_lengths(&out, &pose, &context);
         for s in 0..2 {
             assert!(out.foot_locked[s], "{context}");
@@ -728,7 +750,10 @@ fn pelvis_moving_toward_locked_flat_feet_raises_the_knees_by_at_most_the_flexion
         ("supine", 0.8, std::f32::consts::FRAC_PI_2),
         ("long sitting", d.ankle_to_sole_m, 0.0),
     ] {
-        for root in [false, true] {
+        // Root correction off, a partial gain and the default gain 1, which
+        // moves the whole push into the pelvis in the same frame and leaves
+        // the legs nothing to shorten.
+        for root in [None, Some(0.6_f32), Some(LegIkConfig::default().root_gain)] {
             for push in [0.001_f32, 0.005, 0.020] {
                 let guarded = flat_leg_push(hip_height, torso_tilt, root, slack, push);
                 // 3e-4: for a straight leg the solver recovers the interior
@@ -736,24 +761,34 @@ fn pelvis_moving_toward_locked_flat_feet_raises_the_knees_by_at_most_the_flexion
                 // up to ~1e-3 rad of extra flexion.
                 assert!(
                     guarded < bound + 3e-4,
-                    "{label}, root {root}: a {push} m push raised the knees {guarded} m (guard {bound})"
+                    "{label}, root {root:?}: a {push} m push raised the knees {guarded} m (guard {bound})"
                 );
                 let unguarded =
                     flat_leg_push(hip_height, torso_tilt, root, std::f32::consts::PI, push);
                 eprintln!(
-                    "{label}, root {root}, push {push}: knees rise {guarded:.5} m, {unguarded:.5} m without the guard"
+                    "{label}, root {root:?}, push {push}: knees rise {guarded:.5} m, {unguarded:.5} m without the guard"
                 );
-                // Without the guard the knee offset of a leg asked to shorten
-                // by d is sqrt(thigh·soft(d)): 4.0 mm for 1 mm, 3.2 cm for 5 mm
-                // and 8.9 cm for 2 cm (root correction takes about 10 % of the
-                // push on the first frame).
-                let free = (d.thigh_length_m * soft_extension(0.85 * push)).sqrt();
+                // The legs are left (1 − gain)·push short on the first frame
+                // (the root correction has no lag). Without the guard the knee
+                // offset of a leg asked to shorten by d is sqrt(thigh·soft(d)):
+                // 4.0 mm for 1 mm, 3.2 cm for 5 mm, 8.9 cm for 2 cm and 5.6 cm
+                // for 8 mm (gain 0.6 and 2 cm).
+                let short = (1.0 - root.unwrap_or(0.0)) * push;
+                if short == 0.0 {
+                    // Nothing to guard: both legs stay straight.
+                    assert!(
+                        unguarded < 3e-4 && guarded < 3e-4,
+                        "{label}, root {root:?}: push {push}: {guarded} / {unguarded}"
+                    );
+                    continue;
+                }
+                let free = (d.thigh_length_m * soft_extension(0.95 * short)).sqrt();
                 assert!(
                     unguarded > free,
-                    "{label}, root {root}: push {push} without the guard rose only {unguarded}"
+                    "{label}, root {root:?}: push {push} without the guard rose only {unguarded}"
                 );
-                if push >= 0.005 {
-                    assert!(unguarded > 0.02, "{label}, root {root}: {unguarded}");
+                if short >= 0.005 {
+                    assert!(unguarded > 0.02, "{label}, root {root:?}: {unguarded}");
                     // And the guard is what stops it: it is saturated.
                     assert!(guarded > bound - 3e-4, "{label}: {guarded}");
                 }

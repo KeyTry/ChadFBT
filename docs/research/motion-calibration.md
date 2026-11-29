@@ -102,6 +102,26 @@ Measured (bow with 25–26 cm peak neck displacement, 5 mm headset noise): displ
 - Sensor yaw drift, gravity-estimation error during fast motion, strap slip, soft-tissue motion and real knee kinematics are not modelled.
 - A sensor restart changes its world frame and invalidates neutral; the runtime must call `begin` again after a new neutral capture.
 
+## Optional segments: feet and upper arms (added 2026-11-28, synthetic only)
+
+`OPTIONAL_ROLES` = left/right foot and left/right upper arm. `TrackingCore::begin_motion_calibration` registers (`MotionCalibrator::add_optional`) every optional role that the neutral capture recorded and that is still assigned to the same sensor; the app makes no extra call. With six trackers nothing changes.
+
+- **Model.** The same per-segment tip-line fit, gates and evidence memory as the core segments (`R_i = Ry(ψ_i)·q_i·M_i`, neutral as the reference pose). Only the instructed movement and the tip sign differ (`tip_sign`): a foot hangs toes-down during each knee lift, so the top of the foot tips forward (`+1`, like the calves); an upper arm is raised straight forward to about shoulder height while the torso stays upright, so its shoulder end tips backward (`−1`, like the thighs). The excitation gate is the core one (peak ≥ 15° and ≥ 0.4 s beyond 10°). At neutral the feet must be flat and point straight ahead and the arms hang relaxed at the sides, because neutral defines the segment's zero.
+- **Chest gate for arms.** Upper-arm samples count as evidence only while a fresh chest sample is within 10° of neutral (`arm_max_chest_tilt_degrees`). The bow tips the whole shoulder girdle and would otherwise put the torso's motion into the arm's line, so arm raises must be done upright, not during the bow.
+- **Sign.** One-sided evidence only: there is no joint rule (the knee rule is for thigh/calf pairs), so a two-sided movement leaves the sign undetermined and the segment not ready. Optional segments take no part in the body-turn detector, the knee snapshots or the swap heuristics.
+- **Never blocks the core.** `MotionCalibrationStatus::ready` remains six-core-only; the optional segments are reported separately in `optional_segments`, with `optional_ready()` true when all are ready (or none are registered). `finish_motion_calibration` commits the six core alignments plus each optional segment that is ready at that instant; one that is not ready stays uncalibrated (the foot orientation stays inferred from the shin; no elbow target is published). A later calibration that does not re-solve an optional role keeps its earlier certification from the same session. The skiing-pose fallback solves only the six core roles (feet stay flat in it).
+- **App behaviour.** With optional segments registered the app's movement window is 45 s instead of 30 s. It waits for core-ready and optional-ready to hold together for 0.5 s; from 1 s before the deadline it finishes with the core alone (same 0.5 s hold) and reports each optional tracker it did not calibrate with its first blocker. If the core is not ready at the deadline the request fails exactly as with six trackers. Six-tracker timing is unchanged (`crates/chadfbt-app/src/calibration_request.rs` tests).
+
+Known limits (expected from the model; not measured on a worn body):
+
+- Toes held up (dorsiflexed) during knee lifts tip the foot the other way: a consistently raised foot gives the wrong-sign line, a mix of up and down makes the line two-sided and blocks the sign.
+- Toed-out feet at neutral bias the foot heading by roughly the toe-out angle, undetected, since neutral defines "straight ahead".
+- Arms swung backward (or forward and back) make the line two-sided or flip its sign; raises done while bowing are ignored by the chest gate rather than corrected.
+- A sideways arm raise or a foot rolled inward/outward looks like a different sensor heading, as for every segment.
+- The stance heading filter covers only the six core segments. Since 2026-11-28 separate experimental layers hold foot and upper-arm heading after calibration (ankle hinge, planted-foot hold and anchor, hand anchor; [optional-heading.md](optional-heading.md)); they are synthetic-only, bound rather than eliminate drift, and an upper arm without hand tracking is still not corrected.
+
+Synthetic tests for this path: `crates/tracking-core/tests/motion_calibration_optional.rs`. Nothing about 10-tracker use has been verified on a worn body or in SteamVR/VRChat.
+
 ## Measured synthetic results
 
 `cargo run --release -p tracking-core --example motion_calibration` (rig seed 7, 100 Hz, 0.3° per-axis sensor noise, reference = true body heading unless stated). "Error" is each segment's solved body-forward direction versus truth, in degrees, ordered C H LT RT LC RC; `k` marks a sign chosen by the knee rule. "Ready at" is seconds after neutral.

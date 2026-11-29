@@ -389,3 +389,161 @@ flat on the floor and on a bed, and a deep squat, each with one standing calibra
 can be replayed. Do not recalibrate seated to hide an offset. The procedure is in the
 [user guide](USER-GUIDE.md#sitting-and-lying-down); mechanisms, sources and their transfer limits
 are in [the investigation](research/seated-ik-investigation.md).
+
+### Zero-lag contact-driven pelvis and pair break — November 17, 2026
+
+Leg/torso jitter reported while the chest moved a little with the feet planted. Mechanism: the
+head-down chain gives the chest sensor a lever of several decimetres on the pelvis, and the root
+correction (60 % gain, low-passed with 60 ms) left 40 % of every torso-chain error, and all of
+its fast part, in the pelvis and knees. Changes in `leg_ik.rs`, all synthetic values:
+
+- The pelvis offset is the clamped mean anchor error at gain 1 in the same frame (limit 5 cm
+  with one anchored foot, new `root_max_double_m` 10 cm with two, plus torso slack). Only
+  anchor-set, limit, gain and switch changes are smoothed, by an offset decaying with
+  `root_tau_secs`; anchor creep moves the pelvis with the anchors. New diagnostic `root_limited`.
+- Pair break (`anchor_pair_break_m`, 10 cm plus torso slack): with both feet anchored, when the
+  two anchor errors against the head-down chain differ by more than that, only the foot with the
+  larger error is released (both on an exact tie). A heuristic arbiter, wrong when the
+  torso-chain error happens to point at the truly stationary foot. When a break releases one foot in both gates, the stance gate no longer reports double support, so the other foot, if it was anchored only through double support (not pinned), loses its anchor too until both gates re-plant; the pelvis stays continuous and decays toward the head-down chain meanwhile. Keeping that foot anchored through the stance gate alone would bring single-support stickiness back.
+- Breaks are decided before the root target (pair break, then the per-foot radius against a
+  provisional target of the remaining anchors), and an anchor that breaks does not move that
+  frame's pelvis. Across an anchor-set or configuration change only the motion of the feet
+  anchored in both frames moves the pelvis; the rest decays with `root_tau_secs`. When no
+  anchored foot continues, the feet the contact layer un-planted that frame stand in for them,
+  so a common-mode FK jump in the frame both feet un-plant is not taken by the pelvis at once
+  (found in the replay as a regression of the first version of this rule); feet released by a
+  break never move the pelvis. Found by an
+  independent review: before this, a one-frame jump of one planted foot moved the pelvis by half
+  of it in that frame and released the other foot too.
+
+**What synthetic tests show.** A rigid multi-Hz oscillation of the FK below the neck under
+planted feet leaves published pelvis, hip joints, knees and ankles within a micrometre, from the
+first frame. Through `TrackingCore`, a chest sensor rocking at 1.5 Hz with a fixed headset
+moves the head-down pelvis by 1.4–3.4 cm and the published Waist, knee and foot targets by under
+a micrometre with anchor creep and the support floor off, about 0.5 mm (±2°) to 2.6 mm (±5°)
+with every default on (anchor creep toward FK beyond its 1 cm deadzone). Plant, unplant, lock
+break and configuration switches move the pelvis by at most the decay of the target change per
+frame. One foot sliding in double support is released alone at about 10 cm of disagreement, the
+stationary foot keeps its lock; a pure common-mode error never triggers the pair rule. A
+one-frame 18 cm jump of one foot in double support releases only that foot without moving the
+pelvis; a one-frame jump of the only planted foot breaks its lock without moving the pelvis; a
+one-frame common-mode jump inside the double limit is taken in that frame; a foot leaving while
+moving fast does not move the pelvis in its last frame; a torso-slack-gain change while the
+target is clamped glides. Both feet un-planting in the frame of a 5 cm FK jump below the neck,
+or the only planted foot un-planting while the FK drifts, leaves the pelvis continuous in that
+frame. Costs,
+also synthetic: a false contact hypothesis drags the pelvis by the whole anchor error up to the
+limit (half of it in double support until the pair break), and a slowly sliding supine leg
+trails the model by up to about 10 cm before release. Several guard and floor-clamp regressions
+now run with an explicit 0.6 gain, because at gain 1 a rigid torso-chain drift no longer
+shortens the legs. Handoff, a design consequence: a foot is captured where it is shown (FK ankle plus the current correction), so at gain 1 the pelvis offset is handed from foot to foot unchanged through alternating steps (the former 0.6 gain shrank it by 40 % per handoff); it is bounded by the limit and removed only by anchor creep beyond its deadzone or when both feet unplant. A design consequence, not a measurement.
+
+**Replay.** In a replay of one recorded live session (model output, no ground truth), in spans where the chest sensor turned while the leg sensors were still and both feet were planted, the published pelvis and knee motion dropped to roughly what the leg orientations alone imply, and no foot lock was lost before or after.
+
+**Two contact gates.** At the user's request (feet lift off more easily and are judged planted
+less eagerly) the foot lock got its own contact gate, `lock_contact` (`ContactConfig::foot_lock()`,
+about 0.7× the thresholds and 1/0.7 on the dwell); the stance heading filter keeps the unchanged
+gate. Applying the stricter gate to both was tried first and rejected: in the synthetic suite it
+slowed the stance filter's convergence by about 12–14 % in the walking scenarios and broke the
+rebase-invariance regression (divergence from an unrebased run 0.31° → 1.75°). With the split,
+the stance filter's synthetic metrics are identical to before. Synthetic tests show the lock gate
+plants later and releases earlier than the stance gate on the same motion, never holds a foot the
+stance gate does not, both are reset by the same events, and the rocking-chest regression keeps
+both locks. A replay of one recorded live session (model output, no ground truth) was used to
+compare thresholds. Costs: the lock and the heading filter can disagree about a foot, and less
+locked time means less time in which the contact-driven pelvis applies. The app's **Foot
+planting** multiplier (0.5×–2.0×) scales the lock gate only; a tuning preference, not a
+validated accuracy setting.
+
+**Foot lock tolerance (app setting).** A saved multiplier, 0.5×–2.0×, default 1.0×, that sets
+`lock_break_m` and `anchor_pair_break_m` from their defaults (never compounding). Synthetic:
+a foot sliding in double support is released at about the scaled pair radius (5, 10 and 20 cm
+at 0.5×, 1× and 2×). A tuning preference, not a validated accuracy setting.
+
+**Not verified:** any of this on a worn body; whether the pelvis is better placed in contact on a
+real body, where it now inherits leg-orientation and anchor errors instead of torso-chain errors;
+the 10 cm double-support limit and pair radius, which are engineering choices.
+
+**Anchored versus pinned.** Anchored versus pinned (2026-11-17; synthetic regressions only, worn validation pending). A foot is *anchored* (it holds an anchor: root correction, break and pair rules act on it) while the foot-lock gate pins it or, with `double_support_anchor_enabled` (default on), while the stance (drift) gate holds both feet planted; it is *pinned* (ankle steered to its anchor, foot shown flat) only while the foot-lock gate holds it. The published ankle stays continuous through captures and pin changes: a pinned capture starts fully pinned where the ankle is shown; an unpinned capture anchors where the leg model has the foot and keeps showing any decaying release offset; the pin then ramps over `plant_ramp_secs` between that and the anchor, so per frame the ankle moves by at most the ramp step plus the offset's decay (an unpinned capture used to drop the offset at once, found in review). A single foot is anchored only while pinned: at gain 1 a lone anchor pins the ankle through the pelvis. Reason: with the less sticky foot-lock gate alone, the pin let go many times during squats, leans and torso motion while both feet stood still, every release dropped the anchors, and the pelvis and legs fell back to the head-down chain. Costs: starting a step from double support, the lifting foot shows about half its motion until the stance gate or the pair rule releases it, and a foot that is anchored but not pinned shows the leg-model differential as small foot motion instead of knee bend. In a replay of one recorded live session (model output, no ground truth), with the less sticky foot-lock gate the pelvis followed the head-down chain whenever the pin released during squats and leans; anchoring the pelvis by the drift gate in double support was introduced to remove that. Synthetic tests: anchored but unpinned feet keep pelvis, hip joints, knees and ankles in place under a rigid torso-chain oscillation, and without anchors everything follows the head-down chain; toggling the pin moves the ankle by at most one ramp step per frame; an anchored, unpinned foot still breaks and requests its release; through `TrackingCore` with the foot-lock gate unable to plant, the drift gate keeps both feet anchored and the Waist and knees still within the rocking-chest bound, while with `double_support_anchor_enabled` off they follow the head-down chain; a single stance-planted foot is anchored exactly while pinned; a step starting from double support shows about half the lifting foot's motion and the pelvis glides back after the release.
+
+### Prediction lead on published orientations only — November 17, 2026
+
+**Mechanism.** The prediction lead rotated the six body sensors inside the segment computation,
+and those led rotations built the whole head-down chain while the headset stayed at the solve
+time. Every joint below a moving sensor was displaced by lever × angular rate × lead, rate noise
+was multiplied by lead and lever, and a chain mixing led sensors with an un-led headset is not a
+forecast of the body. Separately, the extrapolation cap applied to `age + lead`, so a lead above
+about 25 ms froze the led orientation for the rest of each sample interval and then jumped at
+the next sample.
+
+**Change.** The chain and everything derived from it (positions, both contact gates, stance
+filter, support floor, leg IK, inferred foot orientation, `segments` diagnostics) use the
+solve-time rotation only. The lead advances only the orientation published on targets whose
+orientation is a measured sensor (Chest, Waist, knees, a direction-certified foot IMU,
+upper-arm elbows). The horizon is `min(age, max_extrapolation_secs) + lead`. Held, stale,
+unhealthy and silent sensors get no lead. With lead 0 the output is unchanged bit for bit.
+
+**What synthetic tests show.** Through `TrackingCore` on a walk with squats, a 30 ms lead and no
+lead give identical frames except the measured targets' orientations, which are advanced by
+each sensor's own rate × lead; an inferred foot's orientation is identical. Silent, held and
+unhealthy sensors get no lead. At a constant rate with 10 ms samples and 2.5 ms queries, a 30 ms
+led orientation advances by equal steps (this fails under the old cap). In a replay of one recorded live session (model output, no ground truth) the led chain forecast joint positions no better than the un-led chain while being about twice as rough frame to frame.
+
+**Not verified:** any of this on a worn body; whether a lead improves perceived latency in VR.
+
+### Movement calibration of optional feet and upper arms — November 28, 2026
+
+**Change.** Movement calibration also solves the optional foot and upper-arm trackers (up to 10
+body trackers) when they were captured by the neutral pose: foot from the toes-down hang during
+each knee lift, upper arm from raising both arms forward twice while upright (arm samples are
+ignored while the chest is tilted more than 10°). The six core segments alone decide `ready`;
+an optional segment not ready at the finish stays uncalibrated. In the app, registered optional
+trackers extend the movement window from 30 s to 45 s and delay the automatic finish until they
+are ready; from 1 s before the deadline a core-ready calibration finishes without them, and the
+success message and spoken result name each optional tracker that was not calibrated and why.
+The skiing-pose fallback still solves only the six core roles. Method and known limits:
+[motion-calibration.md](research/motion-calibration.md#optional-segments-feet-and-upper-arms-added-2026-11-28-synthetic-only).
+
+**Synthetic tests (neutral, synthetic values).** Core: `crates/tracking-core/tests/motion_calibration_optional.rs`
+(being written alongside this change; no results are claimed here). App, in `cargo test -p chadfbt`:
+`calibration_request.rs` pins six-tracker timing through the new entry point, an optional
+segment delaying the finish, a not-ready optional segment at the deadline still finishing
+with the core, and a not-ready core at the extended deadline failing as before;
+`voice_prompts.rs` and `runtime.rs` cover the optional wording, guidance order (core first)
+and the result message; `ui.rs` covers the optional labels, instructions and setup summary.
+These tests check the timing and wording logic, not tracking accuracy.
+
+**Not verified:** nothing about 10-tracker use has been verified on a worn body or in
+SteamVR/VRChat. SteamVR elbow trackers appear only once an upper-arm tracker is calibrated, and
+`chadfbt-anchors.exe --assign-core-roles` still assigns only the six core SteamVR roles: elbow
+roles must be assigned in SteamVR by hand. Foot and upper-arm IMU yaw is not corrected by the
+stance heading filter itself; the separate layers below were added the same day.
+
+### Guards and heading layers for the optional trackers — November 28, 2026
+
+**Change.** Three experimental layers for the optional trackers
+([optional-heading.md](research/optional-heading.md)), switchable in *Estimator · experimental*
+(core defaults off, app defaults on; settings saved before them load with them on): an
+ankle-hinge heading correction and plausibility guard for foot IMUs, a planted-foot heading
+hold whose held heading anchors the calf inside the stance heading filter (with a contact veto
+for a fast-turning foot), and an upper-arm heading correction from the hand/controller anchor
+with a reduced-confidence guard. A restarted tracker assigned only to an optional role no
+longer voids the calibration: a foot is suppressed until the ankle hinge re-acquires its heading
+(or, with the foot layer off, loses its certification), an upper arm loses its certification
+until the next movement calibration; the event is recorded (`optional_restart`) and replayed.
+A suspected left/right foot-tracker swap is now a movement-calibration blocker
+(`SuspectedSwap`) with its own wording.
+
+**Synthetic tests (neutral, synthetic values).** Core: `crates/tracking-core/tests/optional_heading.rs`
+(written alongside this change by a separate effort; no results are claimed here). App, in
+`cargo test -p chadfbt`: `runtime.rs` covers the restart decision (core restart wins, optional-only
+restarts keep the calibration, one device with two optional IMUs), the record round trip, the
+settings defaults, their application to the core and loading of older settings; `ui.rs` maps
+every status key of the core module to plain words and covers the diagnostics lines, badges and
+switch annotations; `voice_prompts.rs` covers the restart and swap wording. These tests check
+decision, wording and plumbing logic, not tracking accuracy.
+
+**Not verified:** nothing about these layers has been checked on a worn body. That they reduce
+foot, calf or elbow heading drift is a hypothesis (H11 in [RESEARCH-PLAN.md](RESEARCH-PLAN.md));
+they add a lower-drift reference and do not eliminate drift, and the absolute reference remains
+the headset. The restart handling has not been exercised with a real tracker reboot.

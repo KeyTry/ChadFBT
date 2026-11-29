@@ -89,6 +89,24 @@ backwards releases both feet and never manufactures dwell.
 The calf yaw-rate gate matters: turning on the spot pivots the planted foot, which moves the
 ankle around the ball of the foot and would otherwise be read as a displacement mismatch.
 
+**Two gates (2026-11-17; user preference: feet lift off more easily and plant less eagerly;
+synthetic regressions and one replay only, worn validation pending).** The same tracker runs
+twice on the same ankles, allowances and torso motion. `EstimatorConfig.contact` (the defaults
+above, unchanged) gates the stance heading filter's evidence. `EstimatorConfig.lock_contact`
+(`ContactConfig::foot_lock()`) gates the leg IK foot lock: enter below 0.14 m/s, 4.5 cm and
+28 °/s, plant after 110 ms, leave above 0.32 m/s, 7 cm, 65 °/s, 0.10 m/s vertical or 11° of
+calf yaw (about 0.7× the thresholds and 1/0.7 on the dwell). Design choice: the heading filter
+is statistically gated (innovation gate, outlier streaks) and benefits from more contact
+evidence, and stricter gates measurably slowed its synthetic convergence and its robustness to
+a rebase; the foot lock pins a visible foot and drags the pelvis, so a false or late-released
+plant is directly visible. Different costs of error justify different gates. A release
+requested by the heading filter or by a lock or pair break releases the foot in both gates.
+The lock gate runs only while leg IK runs. Costs: the lock and the heading filter can disagree
+about whether a foot is planted (a foot can be heading evidence while not locked), and less
+locked time means less time in which the contact-driven pelvis applies. A replay of one recorded
+live session (model output, no ground truth) was used to compare thresholds. The app's **Foot
+planting** multiplier scales `lock_contact` only.
+
 ## 3. Stance heading filter (`stance_heading.rs`)
 
 ### Observation
@@ -226,6 +244,8 @@ These were added during implementation because the first version failed specific
 
 Top-down forward kinematics puts every upstream error (neck model, spine, bone lengths) into
 the feet. With stationary-point hypotheses available the residual can be distributed instead.
+Since 2026-11-17 the hypotheses used here come from the foot-lock gate (`lock_contact`, section
+2), not from the heading filter's gate. Anchored versus pinned (2026-11-17; synthetic regressions only, worn validation pending). A foot is *anchored* (it holds an anchor: root correction, break and pair rules act on it) while the foot-lock gate pins it or, with `double_support_anchor_enabled` (default on), while the stance (drift) gate holds both feet planted; it is *pinned* (ankle steered to its anchor, foot shown flat) only while the foot-lock gate holds it. The published ankle stays continuous through captures and pin changes: a pinned capture starts fully pinned where the ankle is shown; an unpinned capture anchors where the leg model has the foot and keeps showing any decaying release offset; the pin then ramps over `plant_ramp_secs` between that and the anchor, so per frame the ankle moves by at most the ramp step plus the offset's decay (an unpinned capture used to drop the offset at once, found in review). A single foot is anchored only while pinned: at gain 1 a lone anchor pins the ankle through the pelvis. Reason: with the less sticky foot-lock gate alone, the pin let go many times during squats, leans and torso motion while both feet stood still, every release dropped the anchors, and the pelvis and legs fell back to the head-down chain. Costs: starting a step from double support, the lifting foot shows about half its motion until the stance gate or the pair rule releases it, and a foot that is anchored but not pinned shows the leg-model differential as small foot motion instead of knee bend. In a replay of one recorded live session (model output, no ground truth), with the less sticky foot-lock gate the pelvis followed the head-down chain whenever the pin released during squats and leans; anchoring the pelvis by the drift gate in double support was introduced to remove that.
 
 1. **Anchor.** When a foot becomes planted, its anchor is the FK ankle position. While planted,
    its horizontal coordinates creep toward FK with τ = 4 s only for the part of the error beyond
@@ -234,12 +254,62 @@ the feet. With stationary-point hypotheses available the residual can be distrib
    of it, the FK height beyond 8 cm, blended between and weighted by the standing-floor prior
    below. With that prior at zero the anchor height follows FK, so a lock need not fix the
    foot's vertical coordinate.
-2. **Root correction.** `c_target = mean over planted feet of (anchor_s − fk_ankle_s)`, scaled
-   by `root_gain = 0.6`, clamped to 5 cm, low-passed with τ = 60 ms, and decaying to zero with
-   the same τ when nothing is planted. The pelvis moves by `c`; the chest moves by
+2. **Root correction.** `T(anchors) = clamp(root_gain · mean over anchored feet of
+   (anchor_s − fk_ankle_s), limit)` with `root_gain = 1`, `limit` = 5 cm with one anchored foot
+   and 10 cm (`root_max_double_m`) with two, each plus the torso slack; zero without anchors or
+   with root correction off. Order within a frame: anchor capture and creep; lock breaks (pair
+   break, then the per-foot radius against a provisional target from the remaining anchors); the
+   final target `T_now` from the surviving anchors only, so an anchor that breaks this frame does
+   not move this frame's pelvis. Transition: with `C` the feet in both last frame's and this
+   frame's final sets and `T_C` their own target (zero if `C` is empty, limit by `C`'s count)
+   under last frame's gain, limits and slack gain,
+   `d ← d · e^(−dt/τ) + (T_C(now anchors, now ankles) − T_now) + (T_prev − T_C(previous anchors,
+   previous ankles))`, `c = T_now + d`, τ = 60 ms. With an unchanged set and configuration both
+   brackets are exactly zero: `c` is the target in the same frame, anchor creep included.
+   When no anchored foot continues (`C` empty), the feet the contact layer un-planted in this frame stand in for `C`, at their previous anchors against this frame's FK ankles: their last frame is the only evidence of where the pelvis is, so it stays continuous through that frame's FK motion (a headset hiccup, say) and then decays. Feet released because their hypothesis was judged false (pair or per-foot break) never move the pelvis. A
+   plant, unplant, lock break, limit, gain, slack-gain or switch change makes the pelvis continue
+   from its previous value plus the continuing feet's own change (neither a pre-existing
+   difference between the feet nor a departing foot's last motion steps it); the remainder goes
+   into `d` and decays with τ, which is also
+   how `c` returns to zero after the last foot unplants (snapping to exactly zero below 1 µm).
+   The pelvis moves by `c`; the chest moves by
    `c · L.neck_to_chest / (L.neck_to_chest + L.chest_to_hip)`; the neck and head do not move.
+   *Changed 2026-11-17; synthetic regressions and one replay only, worn validation pending.*
+   Previously the target was scaled by 0.6, clamped to 5 cm and low-passed with τ = 60 ms. The
+   reasoning for the change is a model assumption, not a measurement: the legs are modelled as
+   rigid bones with well-coupled sensors that in double support close the chain between the two
+   anchors, while the torso chain is two rigid rods driven by
+   sensors on soft tissue (the chest sensor has a lever of several decimetres on the pelvis). In
+   contact the chain-closure residual therefore belongs in the unmeasured spine, not in the
+   measured legs, and a low-pass of the error passes exactly the fast part of torso motion into
+   the legs (the 0.6 gain also put 40 % of every torso-chain error there). One replay of a
+   recorded live session (model output, no ground truth) was consistent with this. Demonstrated only on
+   synthetic input: a rigid oscillation of the FK below the neck under planted feet leaves the
+   published pelvis and legs in place to well under a millimetre, including the first frame, and
+   a plant or unplant moves the pelvis by the continuing feet's own change plus at most the decay
+   of the target change per frame, while a lock or pair break does not move that frame's pelvis.
+   Costs:
+   a false contact hypothesis now drags the pelvis by the full anchor error up to the limit
+   (previously 60 %; in double support half of it, until the pair break below), and the pelvis
+   position in contact inherits
+   leg-orientation and anchor errors instead of torso-chain errors. Handoff: a foot is captured where it is shown (FK ankle plus the current correction), so at gain 1 the pelvis offset is handed from foot to foot unchanged through alternating steps (the former 0.6 gain shrank it by 40 % per handoff); it is bounded by the limit and removed only by anchor creep beyond its deadzone or when both feet unplant. A design consequence, not a measurement.
+   **Pair break** (same date and status). Only when both feet are anchored, before the per-foot
+   rule: with `e_s = anchor_s − fk_ankle_s`, if `|e_0 − e_1| > anchor_pair_break_m` (10 cm) plus
+   the torso slack, release exactly the foot with the larger `|e_s|`, or both on an exact tie (so
+   the result does not depend on index order). Reason: with gain 1 in double support the two
+   locks are left with equal and opposite errors, so a single sliding foot broke both. The two
+   anchors are tied together by measured leg geometry; when they disagree beyond the radius one
+   hypothesis is false, and the head-down chain is the only third opinion available. A heuristic
+   arbiter, wrong when the torso-chain error happens to point at the truly stationary foot. The
+   surviving foot is judged against its own single-support target in the same frame, and the
+   pelvis continues from its previous value plus that foot's own change. Synthetic: one foot sliding while the other stands still is released
+   alone at a disagreement of about 10 cm with the pelvis dragged by about half of that; a pure
+   common-mode error never triggers the rule. When a break releases one foot in both gates, the stance gate no longer reports double support, so the other foot, if it was anchored only through double support (not pinned), loses its anchor too until both gates re-plant; the pelvis stays continuous and decays toward the head-down chain meanwhile. Keeping that foot anchored through the stance gate alone would bring single-support stickiness back.
 3. **Foot lock.** After root correction, a planted ankle is steered to its anchor when the
-   remaining error is ≤ 7 cm (otherwise the lock breaks and the contact is force-released). The
+   remaining error is ≤ 7 cm (otherwise the lock breaks and the contact is force-released). Since
+   2026-11-17 the breaks are decided before the root target (item 2) and the remaining error is
+   computed against the provisional target of the remaining anchors, never with `d`, so a
+   decaying transition offset never breaks a lock by itself; the pair break runs first. The
    knee is recomputed by two-bone IK from the corrected hip joint toward the anchor, using the FK
    knee as the pole so measured bend direction is preserved. The reach is capped at
    `L.thigh + L.calf` with no margin (the configured reach margin protects minimum reach only),
@@ -322,9 +392,18 @@ backward-lean rules, the `explained` fade and the soft extension have none.
 
 - Per sensor, angular velocity from consecutive measured quaternions
   `ω = 2·log(q_k·q_{k−1}⁻¹)/Δt` (shortest arc, valid for 2 ms ≤ Δt ≤ 50 ms), EMA τ = 25 ms.
-- At solve time, each orientation is extrapolated by `Δ = min(now − t_last + lead, 35 ms)` only
-  if a sample arrived within the last 60 ms; otherwise ω is treated as zero. The firmware
-  suppresses packets when rotation is unchanged, so silence means "still", not "keep turning".
+- At solve time, each orientation is extrapolated by `Δ = min(now − t_last, 35 ms)` only if a
+  sample arrived within the last 60 ms; otherwise ω is treated as zero. The firmware suppresses
+  packets when rotation is unchanged, so silence means "still", not "keep turning". This
+  solve-time rotation builds the whole chain and everything derived from it.
+- *Changed 2026-11-17 (synthetic regressions only, worn validation pending):* the prediction lead
+  advances only the orientation published on a target whose orientation is a measured sensor,
+  by `Δ = min(now − t_last, 35 ms) + lead`; the cap bounds how long a rate is trusted after the
+  last sample, and the lead (at most 30 ms) is added on top. Previously the lead also rotated the
+  chain: lever × rate × lead displaced every joint below a led sensor, and a head-down chain that
+  mixes led sensors with an un-led headset is not a forecast of the body. And with the cap on
+  `age + lead`, a lead above about 25 ms froze the led orientation for the rest of each 10 ms
+  sample interval and then jumped at the next sample. In a replay of one recorded live session (model output, no ground truth) the led chain forecast joint positions no better than the un-led chain while being about twice as rough frame to frame.
 - Target linear velocity is an EMA (τ = 30 ms) finite difference of target position; angular
   velocity is the owning segment's ω rotated into standing space. Both are sent to the driver so
   SteamVR can extrapolate tracker poses to the client's predicted display time instead of showing
@@ -413,7 +492,7 @@ from the app's UI, which switches whole layers.
 2. **Horizontal consistency in bends.** The torso's horizontal uncertainty
    `k·(neck_to_chest·sin θ_chest + chest_to_hip·sin θ_spine)` with `k = 0.3` is added to the
    root-correction limit (5 cm), the lock-break radius (7 cm) and the horizontal anchor-creep
-   deadzone (1 cm). `k = 0.3` makes the lock radius about 24 cm in a 75° bow, which covers the
+   deadzone (1 cm). (The root-correction limits and gain changed on 2026-11-17, see section 4.) `k = 0.3` makes the lock radius about 24 cm in a 75° bow, which covers the
    2–15 cm horizontal ankle errors seen in the bows. A planted anchor's height is drawn to the
    floor while its ankle is within 3 cm of it (follows the model beyond 8 cm, τ = 0.3 s; since
    2026-11-16 only in proportion to the standing-floor prior), so neither a

@@ -102,6 +102,15 @@ pub(crate) fn apply_event(
             core.clear_calibration();
             ("clear", *at, Ok(()))
         }
+        Record::OptionalRestart { at, id } => {
+            let result = match core.optional_sensor_restarted(id) {
+                Some(_) => Ok(()),
+                None => Err(CoreError(format!(
+                    "{id} is not assigned to an optional role"
+                ))),
+            };
+            ("optional_restart", *at, result)
+        }
         Record::Rebase { at, yaw_radians } => {
             core.rebase_standing_space(*yaw_radians);
             ("rebase", *at, Ok(()))
@@ -374,6 +383,7 @@ fn event_time(record: &Record) -> Option<f64> {
         | Record::RevokeHold { at, .. }
         | Record::UndoRecovery { at }
         | Record::Clear { at }
+        | Record::OptionalRestart { at, .. }
         | Record::Rebase { at, .. }
         | Record::TrackingSpaceEvent { at, .. }
         | Record::AlignToHeadset { at }

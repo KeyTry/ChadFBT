@@ -75,10 +75,18 @@ fn extrapolation_of_constant_rate_lands_within_a_fifth_of_a_degree_at_30ms() {
             > 4.0
     );
 
-    // The horizon (age + lead) is bounded to 35 ms.
-    let bounded = estimator.extrapolate(last + 0.020, 0.030).unwrap();
-    let error = bounded.angle_to(truth(last + 0.035)).to_degrees();
-    assert!(error < 0.2, "bounded horizon error {error} deg");
+    // Only the age is bounded (35 ms); the lead is added on top. 20 ms old
+    // plus a 30 ms lead advances by 50 ms...
+    let led = estimator.extrapolate(last + 0.020, 0.030).unwrap();
+    let error = led.angle_to(truth(last + 0.050)).to_degrees();
+    assert!(error < 0.3, "led horizon error {error} deg");
+    // ...and 50 ms old (within the 60 ms silence) by the capped 35 ms plus 30.
+    let capped = estimator.extrapolate(last + 0.050, 0.030).unwrap();
+    let error = capped.angle_to(truth(last + 0.065)).to_degrees();
+    assert!(error < 0.4, "capped horizon error {error} deg");
+    let unled = estimator.extrapolate(last + 0.050, 0.0).unwrap();
+    let error = unled.angle_to(truth(last + 0.035)).to_degrees();
+    assert!(error < 0.2, "capped age error {error} deg");
 }
 
 #[test]
@@ -181,8 +189,48 @@ fn configurable_extrapolation_bound_is_respected() {
         ..Default::default()
     });
     let last = feed_constant_rate(&mut estimator, 0.3);
-    let q = estimator.extrapolate(last, 0.5).unwrap();
+    // The age is capped at 10 ms; a lead is added on top of the capped age.
+    let q = estimator.extrapolate(last + 0.030, 0.0).unwrap();
     assert!(q.angle_to(truth(last + 0.010)).to_degrees() < 0.1);
+    let q = estimator.extrapolate(last + 0.030, 0.020).unwrap();
+    assert!(q.angle_to(truth(last + 0.030)).to_degrees() < 0.1);
+}
+
+#[test]
+fn a_led_orientation_advances_smoothly_through_each_sample_interval() {
+    // Constant rate, a sample every 10 ms, queries every 2.5 ms, the largest
+    // lead the estimator config allows (30 ms). Every query must advance by
+    // the same angle: no freeze late in the interval and no jump when the next
+    // sample arrives. (With the cap on `age + lead`, a 30 ms lead hit the
+    // 35 ms cap after 5 ms of each interval and then jumped at the sample.)
+    let lead = f64::from(tracking_core::EstimatorConfig::MAX_PREDICTION_LEAD_SECS);
+    let omega = DVec3::new(0.0, 3.0, 0.0);
+    let start = DQuat::from_rotation_x(0.3);
+    let at = |t: f64| (DQuat::from_scaled_axis(omega * t) * start).as_quat();
+    let mut estimator = AngularRateEstimator::default();
+    let mut previous: Option<Quat> = None;
+    let mut steps = Vec::new();
+    for k in 0..200 {
+        let now = k as f64 * 0.0025;
+        if k % 4 == 0 {
+            estimator.observe(now, at(now));
+        }
+        let Some(q) = estimator.extrapolate(now, lead) else {
+            continue;
+        };
+        if let Some(p) = previous.filter(|_| now > 0.2) {
+            steps.push(q.angle_to(p));
+        }
+        previous = Some(q);
+    }
+    let expected = (3.0 * 0.0025) as f32;
+    for step in &steps {
+        assert!(
+            (step - expected).abs() < 0.05 * expected,
+            "step {step} rad, expected {expected}: {steps:?}"
+        );
+    }
+    assert!(steps.len() > 100);
 }
 
 #[test]

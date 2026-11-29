@@ -1409,3 +1409,335 @@ fn flexed_spine_replays_are_deterministic() {
         );
     }
 }
+
+fn target(frame: &TrackingFrame, role: TargetRole) -> &TargetPose {
+    frame.targets.iter().find(|t| t.role == role).unwrap()
+}
+
+/// A wearer stands still with both feet planted and the headset fixed while only
+/// the chest sensor rocks back and forth by `degrees` at 1.5 Hz (soft tissue under
+/// the chest tracker, a torso-chain error the legs do not see). Returns, over the
+/// rocking, the largest distance of the published Waist, knee and foot targets
+/// from where they were when it started, and the same for the head-down FK pelvis
+/// joint, plus whether both feet stayed locked on every frame.
+fn rocking_chest(config: TrackingConfig, degrees: f32) -> (f32, f32, bool) {
+    let r = rocking_chest_report(config, degrees);
+    (r.targets_moved, r.hip_moved, r.locked)
+}
+
+struct Rocking {
+    /// Largest move of any of the Waist, knee and foot targets.
+    targets_moved: f32,
+    /// Largest move of the Waist and knee targets only.
+    waist_knees_moved: f32,
+    /// Largest move of the published pelvis joint.
+    hip_moved: f32,
+    /// Both feet pinned on every rocking frame.
+    locked: bool,
+    /// Both feet anchored on every rocking frame.
+    anchored: bool,
+    /// The foot-lock gate planted a foot on some frame.
+    lock_ever_planted: bool,
+}
+
+fn rocking_chest_report(config: TrackingConfig, degrees: f32) -> Rocking {
+    const ROLES: [TargetRole; 5] = [
+        TargetRole::Waist,
+        TargetRole::LeftKnee,
+        TargetRole::RightKnee,
+        TargetRole::LeftFoot,
+        TargetRole::RightFoot,
+    ];
+    let ik = config.estimator.enable_leg_ik;
+    let mut core = calibrated(config);
+    let generator = Scenario::new("standing", vec![Motion::stand(6.0)]).generator();
+    let (mut start, mut hip_start) = (None::<[Vec3; 5]>, None::<Vec3>);
+    let (mut targets_moved, mut hip_moved, mut locked) = (0.0_f32, 0.0_f32, true);
+    let (mut waist_knees_moved, mut anchored, mut lock_ever_planted) = (0.0_f32, true, false);
+    for k in 0..600 {
+        let t = k as f64 / HZ;
+        let at = START + t;
+        let truth = generator.frame(t);
+        let mut worn = truth.rotations;
+        let rocking = t >= 2.0;
+        if rocking {
+            let angle =
+                degrees.to_radians() * (std::f32::consts::TAU * 1.5 * (t - 2.0) as f32).sin();
+            worn[0] = (worn[0] * Quat::from_rotation_x(angle)).normalize();
+        }
+        for (i, role) in Role::CORE.into_iter().enumerate() {
+            core.ingest(sample(role, at, worn[i])).unwrap();
+        }
+        let frame = core.solve(at, &anchors(at, truth.head_position, truth.head_rotation));
+        assert_finite(&frame);
+        if !rocking {
+            continue;
+        }
+        for role in ROLES {
+            assert!(target(&frame, role).valid, "t {t}: {role:?}");
+        }
+        if ik {
+            assert!(frame.estimator.leg_ik_active, "t {t}");
+            locked &= frame.estimator.leg_ik.foot_locked == [true; 2];
+            anchored &= frame.estimator.leg_ik.anchored == [true; 2];
+            assert!(!frame.estimator.leg_ik.root_limited, "t {t}");
+        }
+        let positions = ROLES.map(|role| Vec3::from_array(target(&frame, role).position));
+        lock_ever_planted |= frame.estimator.lock_contacts.iter().any(|c| c.planted());
+        let reference = *start.get_or_insert(positions);
+        for (i, (now, then)) in positions.into_iter().zip(reference).enumerate() {
+            targets_moved = targets_moved.max((now - then).length());
+            if i < 3 {
+                waist_knees_moved = waist_knees_moved.max((now - then).length());
+            }
+        }
+        let hip = joint(&frame, JointRole::Hip);
+        hip_moved = hip_moved.max((hip - *hip_start.get_or_insert(hip)).length());
+    }
+    Rocking {
+        targets_moved,
+        waist_knees_moved,
+        hip_moved,
+        locked,
+        anchored,
+        lock_ever_planted,
+    }
+}
+
+#[test]
+fn a_rocking_chest_sensor_over_planted_feet_does_not_move_the_pelvis_or_the_legs() {
+    let mut fk = current();
+    fk.estimator.enable_leg_ik = false;
+    // The root correction alone: the slow mechanisms that legitimately move a
+    // planted foot are switched off (anchor creep toward FK beyond its 1 cm
+    // deadzone, and the support floor's low-passed pull).
+    let mut isolated = current();
+    isolated.estimator.leg_ik.anchor_deadzone_m = 0.10;
+    isolated.estimator.leg_ik.support_floor_enabled = false;
+    for degrees in [2.0_f32, 5.0] {
+        let (_, chain_moved, _) = rocking_chest(fk.clone(), degrees);
+        let (moved, _, locked) = rocking_chest(current(), degrees);
+        let (root_only, _, root_only_locked) = rocking_chest(isolated.clone(), degrees);
+        println!(
+            "chest rocking ±{degrees}° at 1.5 Hz: head-down pelvis moves {:.2} cm, published \
+             Waist/knee/foot targets {:.3} mm ({:.4} mm without creep and floor pull), both \
+             feet locked throughout: {locked}",
+            chain_moved * 100.0,
+            moved * 1000.0,
+            root_only * 1000.0
+        );
+        // The head-down chain carries the chest error into the pelvis...
+        assert!(chain_moved > 0.01, "{chain_moved}");
+        // ...the planted legs, closing the chain, keep pelvis, knees and feet in
+        // place.
+        assert!(locked && root_only_locked);
+        assert!(root_only < 1.0e-5, "{degrees}°: {root_only}");
+        // With every default on, the anchors creep toward FK wherever the
+        // chain error exceeds the 1 cm deadzone, and the targets follow them:
+        // about 0.5 mm at ±2° (1.4 cm of chain error), about 2.6 mm at ±5°
+        // (3.4 cm), nearly all of it creep. That is the creep doing its job on
+        // a sustained error, not the root correction; only ±2° stays inside a
+        // millimetre.
+        if degrees <= 2.0 {
+            assert!(moved < 0.001, "{moved}");
+        } else {
+            assert!(moved < 0.004, "{moved}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two contact gates (2026-11-17): stance evidence (`contact`) and foot lock
+// (`lock_contact`, less sticky).
+
+#[test]
+fn the_foot_lock_gate_plants_later_and_releases_earlier_than_the_stance_gate() {
+    let scenario = Scenario::new(
+        "walk, rest, knee lift",
+        vec![
+            Motion::stand(1.0),
+            Motion::walk(4),
+            Motion::stand(1.5),
+            Motion::knee_lift(0),
+            Motion::stand(1.0),
+        ],
+    );
+    let steps = run(current(), &scenario);
+    let (mut onset, mut lift) = (0_usize, 0_usize);
+    let mut previous_lock = [false; 2];
+    let mut last_lock = [f64::NEG_INFINITY; 2];
+    for step in steps.iter().filter(|s| s.t > 0.5) {
+        assert_finite(&step.frame);
+        let e = &step.frame.estimator;
+        let stance = e.contacts.map(|c| c.planted());
+        let lock = e.lock_contacts.map(|c| c.planted());
+        for s in 0..2 {
+            // The lock gate is stricter on every threshold and dwell: a foot
+            // planted for the lock is planted for the heading filter too.
+            assert!(!lock[s] || stance[s], "t {:.2} foot {s}", step.t);
+            // Leg IK pins only feet the lock gate holds planted, apart from
+            // the pin ramping out over `plant_ramp_secs` (80 ms) after the
+            // gate lets go while the foot stays anchored in double support.
+            if lock[s] {
+                last_lock[s] = step.t;
+            }
+            assert!(
+                !e.leg_ik.foot_locked[s] || lock[s] || step.t - last_lock[s] < 0.0905,
+                "t {:.2} foot {s}",
+                step.t
+            );
+            assert!(!e.leg_ik.foot_locked[s] || e.leg_ik.anchored[s]);
+            if stance[s] && !lock[s] {
+                if previous_lock[s] {
+                    lift += 1;
+                } else {
+                    onset += 1;
+                }
+            }
+        }
+        previous_lock = lock;
+    }
+    println!(
+        "two gates: {onset} frames planted for the heading filter before the lock, \
+         {lift} frames still planted for it after the lock released"
+    );
+    assert!(onset > 0, "the lock gate never planted later");
+    assert!(lift > 0, "the lock gate never released earlier");
+}
+
+#[test]
+fn both_contact_gates_are_reset_by_the_same_events() {
+    let planted_both = |frame: &TrackingFrame| {
+        let e = &frame.estimator;
+        e.contacts.iter().all(|c| c.planted()) && e.lock_contacts.iter().all(|c| c.planted())
+    };
+    let swing_both = |frame: &TrackingFrame| {
+        let e = &frame.estimator;
+        e.contacts.iter().all(|c| !c.planted()) && e.lock_contacts.iter().all(|c| !c.planted())
+    };
+    let generator = Scenario::new("standing", vec![Motion::stand(4.0)]).generator();
+    let mut core = calibrated(current());
+    let mut clock = 0.0_f64;
+    let mut step = |core: &mut TrackingCore, skip: f64| {
+        clock += 1.0 / HZ + skip;
+        let t = clock;
+        let at = START + t;
+        // A still stance: the truth pose does not change with time.
+        let truth = generator.frame(t.min(3.9));
+        for (i, role) in Role::CORE.into_iter().enumerate() {
+            core.ingest(sample(role, at, truth.rotations[i])).unwrap();
+        }
+        core.solve(at, &anchors(at, truth.head_position, truth.head_rotation))
+    };
+    let settle = |core: &mut TrackingCore,
+                  step: &mut dyn FnMut(&mut TrackingCore, f64) -> TrackingFrame| {
+        let mut last = None;
+        for _ in 0..40 {
+            last = Some(step(core, 0.0));
+        }
+        last.unwrap()
+    };
+    assert!(planted_both(&settle(&mut core, &mut step)));
+    // An interruption (an explicit rebase) forgets both.
+    core.rebase_standing_space(0.3);
+    let frame = step(&mut core, 0.0);
+    assert!(swing_both(&frame), "{:?}", frame.estimator.lock_contacts);
+    core.rebase_standing_space(-0.3);
+    assert!(planted_both(&settle(&mut core, &mut step)));
+    // A gap longer than `max_gap_secs` releases both.
+    let frame = step(&mut core, 0.3);
+    assert!(swing_both(&frame), "{:?}", frame.estimator.lock_contacts);
+    assert!(planted_both(&settle(&mut core, &mut step)));
+    // Both layers off resets both.
+    let mut off = current();
+    off.estimator.enable_leg_ik = false;
+    off.estimator.enable_stance_heading = false;
+    core.set_config(off).unwrap();
+    let frame = step(&mut core, 0.0);
+    assert!(swing_both(&frame));
+    // Leg IK off alone: the lock gate does not run, the stance gate does.
+    let mut stance_only = current();
+    stance_only.estimator.enable_leg_ik = false;
+    core.set_config(stance_only).unwrap();
+    let frame = settle(&mut core, &mut step);
+    assert!(frame.estimator.contacts.iter().all(|c| c.planted()));
+    assert!(frame.estimator.lock_contacts.iter().all(|c| !c.planted()));
+}
+
+#[test]
+fn without_a_pin_the_drift_gate_still_anchors_the_pelvis_in_double_support() {
+    // The foot-lock gate is made unable to plant (a 5 s dwell and a
+    // vanishing speed gate) while the stance gate plants both feet. With
+    // `double_support_anchor_enabled` the feet stay anchored and the Waist and
+    // knee targets move far less than the head-down pelvis, as in the rocking
+    // test; without it they follow the head-down chain.
+    let degrees = 2.0;
+    let never_pinned = |double: bool| {
+        let mut config = current();
+        config.estimator.lock_contact.settle_secs = 5.0;
+        config.estimator.lock_contact.enter_speed_mps = 1.0e-5;
+        config.estimator.leg_ik.double_support_anchor_enabled = double;
+        config
+    };
+    let mut fk = current();
+    fk.estimator.enable_leg_ik = false;
+    let chain = rocking_chest_report(fk, degrees).hip_moved;
+    let with = rocking_chest_report(never_pinned(true), degrees);
+    let without = rocking_chest_report(never_pinned(false), degrees);
+    println!(
+        "never pinned, chest ±{degrees}°: head-down pelvis {:.2} cm; Waist/knees {:.3} mm anchored by \
+         the drift gate, {:.2} cm without",
+        chain * 100.0,
+        with.waist_knees_moved * 1000.0,
+        without.waist_knees_moved * 100.0
+    );
+    assert!(!with.lock_ever_planted && !without.lock_ever_planted);
+    assert!(with.anchored && !with.locked);
+    assert!(chain > 0.01, "{chain}");
+    // Same bound as the rocking test (anchor creep is the residual).
+    assert!(with.waist_knees_moved < 0.001, "{}", with.waist_knees_moved);
+    // No pin and no differential between the feet: the feet stay too.
+    assert!(with.targets_moved < 0.001, "{}", with.targets_moved);
+    assert!(
+        without.waist_knees_moved > 0.5 * chain,
+        "{}",
+        without.waist_knees_moved
+    );
+}
+
+#[test]
+fn a_single_stance_planted_foot_is_anchored_only_while_pinned() {
+    // Walk, rest and a knee lift: whenever the stance gate does not hold both
+    // feet, a foot is anchored exactly while the foot-lock gate pins it; in
+    // double support both are anchored.
+    let scenario = Scenario::new(
+        "walk, rest, knee lift",
+        vec![
+            Motion::stand(1.0),
+            Motion::walk(4),
+            Motion::stand(1.5),
+            Motion::knee_lift(0),
+            Motion::stand(1.0),
+        ],
+    );
+    let (mut single, mut double) = (0, 0);
+    for step in run(current(), &scenario).iter().filter(|s| s.t > 0.5) {
+        let e = &step.frame.estimator;
+        if !e.leg_ik_active {
+            continue;
+        }
+        let stance_both = e.contacts.iter().all(|c| c.planted());
+        for s in 0..2 {
+            let pinned = e.lock_contacts[s].planted();
+            let expected = pinned || stance_both;
+            assert_eq!(e.leg_ik.anchored[s], expected, "t {:.2} foot {s}", step.t);
+            if !stance_both && e.contacts[s].planted() {
+                single += 1;
+            }
+        }
+        if stance_both {
+            double += 1;
+        }
+    }
+    assert!(single > 50 && double > 50, "{single} {double}");
+}

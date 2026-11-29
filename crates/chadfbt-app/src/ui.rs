@@ -4,10 +4,11 @@ use crate::{
     calibration_request::CalibrationRequestPhase,
     identification,
     model::{
-        AppHandle, CalibrationMethod, CalibrationRequestKind, Command, ROLES, Snapshot,
-        TrackerView, WorkerStatus,
+        AppHandle, CalibrationMethod, CalibrationRequestKind, Command, EstimatorSettings, ROLES,
+        Snapshot, TrackerView, WorkerStatus,
     },
     output_mode::{OutputMode, OutputSink},
+    voice_prompts,
 };
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Sense, Stroke, Vec2};
 use glam::{Quat, Vec3};
@@ -17,7 +18,7 @@ use std::{
 };
 use tracking_core::Role;
 use tracking_core::motion_calibration::{
-    MotionCalibrationStatus, MotionGate, MotionReference, MotionSegmentStatus, MotionWarningKind,
+    MotionCalibrationStatus, MotionGate, MotionReference, MotionWarningKind,
 };
 use tray_icon::{
     TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -84,6 +85,12 @@ struct ChadApp {
     /// Prediction lead being dragged; committed on release like the height.
     prediction_lead_ms: f32,
     prediction_lead_dirty: bool,
+    /// Foot lock tolerance being dragged; committed on release likewise.
+    foot_lock_tolerance: f32,
+    foot_lock_tolerance_dirty: bool,
+    /// Foot planting being dragged; committed on release likewise.
+    foot_plant_stickiness: f32,
+    foot_plant_stickiness_dirty: bool,
 }
 
 impl ChadApp {
@@ -130,6 +137,8 @@ impl ChadApp {
         let initial = handle.snapshot();
         let height = initial.height_m;
         let prediction_lead_ms = initial.estimator_settings.prediction_lead_ms;
+        let foot_lock_tolerance = initial.estimator_settings.foot_lock_tolerance;
+        let foot_plant_stickiness = initial.estimator_settings.foot_plant_stickiness;
         Self {
             handle,
             page: 0,
@@ -155,6 +164,10 @@ impl ChadApp {
             manual_observed: None,
             prediction_lead_ms,
             prediction_lead_dirty: false,
+            foot_lock_tolerance,
+            foot_lock_tolerance_dirty: false,
+            foot_plant_stickiness,
+            foot_plant_stickiness_dirty: false,
         }
     }
 
@@ -260,7 +273,7 @@ impl ChadApp {
         section(ui, "02", "Assign body locations", |ui| {
             small(
                 ui,
-                "For six trackers: chest, hip, both thighs and both calves. Match each physical tracker to its location.",
+                "Six trackers are required: chest, hip, both thighs and both calves. Feet and upper arms are optional (up to 10 trackers; experimental). Match each physical tracker to its location.",
             );
             self.identification(ui, s);
             self.assignments(ui, s);
@@ -475,6 +488,9 @@ impl ChadApp {
                     ),
                 );
             }
+            if let Some(text) = optional_summary(s) {
+                small(ui, &text);
+            }
             if !s.desktop_session && !s.hmd_connected {
                 hint(
                     ui,
@@ -511,6 +527,10 @@ impl ChadApp {
                     "First stand upright and still for the neutral capture after a 3-second countdown.",
                 );
                 hint(ui, MOVEMENT_INSTRUCTIONS, TEAL);
+                let (feet, arms) = optional_assigned(s);
+                if let Some(text) = optional_movement_instructions(feet, arms) {
+                    hint(ui, &text, MUTED);
+                }
                 small(
                     ui,
                     if s.desktop_session {
@@ -645,6 +665,7 @@ impl ChadApp {
             .id_salt("manual_mounting")
             .show(ui, |ui| {
                 small(ui, "Use this fallback after neutral calibration if the forward-bend capture does not work. Adjust each assigned tracker, move it to check the result, then confirm its direction. This does not prove the pose or tracking accuracy.");
+                small(ui, "Optional feet and upper arms are confirmed by calibrate-by-movement when their extra movements succeed; the skiing pose never solves them, so confirm them here after a skiing-pose calibration.");
                 if calibration_active(s) {
                     small(ui, "Manual adjustments are unavailable during capture.");
                     return;
@@ -662,7 +683,13 @@ impl ChadApp {
                     .selected_text(body_role_label(&self.manual_role))
                     .show_ui(ui, |ui| {
                         for mount in &s.manual_mounts {
-                            ui.selectable_value(&mut self.manual_role, mount.role.clone(), body_role_label(&mount.role));
+                            let label = format!(
+                                "{}{} · {}",
+                                body_role_label(&mount.role),
+                                if OPTIONAL_ROLE_IDS.contains(&mount.role.as_str()) { " (optional)" } else { "" },
+                                if mount.confirmed { "confirmed" } else { "not confirmed" }
+                            );
+                            ui.selectable_value(&mut self.manual_role, mount.role.clone(), label);
                         }
                     });
                 if old_role != self.manual_role { self.manual_observed = None; }
@@ -718,7 +745,7 @@ impl ChadApp {
                     self.handle.send(Command::ConfirmManualMount { role: self.manual_role.clone() });
                 }
                 if !s.manual_mount_message.is_empty() { hint(ui, &s.manual_mount_message, AMBER); }
-                small(ui, "Confirm only after moving this tracker and checking that the corresponding body segment moves in the intended direction. Confirm every required tracker before live output.");
+                small(ui, "Confirm only after moving this tracker and checking that the corresponding body segment moves in the intended direction. Confirm every required tracker before live output; optional trackers left unconfirmed are not used (foot inferred from the shin, no elbow tracker).");
             });
         ui.add_space(8.);
     }
@@ -935,6 +962,20 @@ impl ChadApp {
                         });
                     });
                     assignment_orientation_status(ui, tracker);
+                    if let Some(role) = tracker.role.as_deref() {
+                        let optional = OPTIONAL_ROLE_IDS.contains(&role);
+                        let (text, color) = match direction_state(s, role) {
+                            Some(true) => ("Direction confirmed", TEAL),
+                            Some(false) if optional => (
+                                "Optional · direction not confirmed (calibrate by movement or confirm manually)",
+                                MUTED,
+                            ),
+                            Some(false) => ("Direction not confirmed", MUTED),
+                            None if optional => ("Optional · not captured by neutral yet", MUTED),
+                            None => ("Not captured by neutral yet", MUTED),
+                        };
+                        ui.label(RichText::new(text).small().color(color));
+                    }
                     if candidate {
                         ui.label(
                             RichText::new("Movement match · awaiting your confirmation")
@@ -1246,6 +1287,12 @@ impl ChadApp {
         if !self.prediction_lead_dirty {
             self.prediction_lead_ms = current.prediction_lead_ms;
         }
+        if !self.foot_lock_tolerance_dirty {
+            self.foot_lock_tolerance = current.foot_lock_tolerance;
+        }
+        if !self.foot_plant_stickiness_dirty {
+            self.foot_plant_stickiness = current.foot_plant_stickiness;
+        }
         egui::CollapsingHeader::new("Estimator · experimental")
             .id_salt("estimator_settings")
             .show(ui, |ui| {
@@ -1267,8 +1314,9 @@ impl ChadApp {
                         ui.checkbox(&mut next.auto_rebase, "Recenter-proof calibration")
                             .on_hover_text("When the headset jumps (a SteamVR recenter or tracking jump), treats it as a turn of the play space and carries calibration over instead of leaving the body rotated. A genuine fast movement misread as a jump could rotate the body; the carry-over count in Health shows when it acted.");
                         ui.checkbox(&mut next.angular_velocity_output, "Send angular velocity to SteamVR")
-                            .on_hover_text("Lets SteamVR extrapolate tracker rotation between updates. Off by default: the reference frame SteamVR expects for this field is unverified, so a wrong frame would make trackers spin or wobble during motion.");
+                            .on_hover_text("Lets SteamVR extrapolate tracker rotation between updates. Off by default: the reference frame SteamVR expects for this field is unverified, so a wrong frame would make trackers spin or wobble during motion. With a Prediction lead above 0 ms the rotation is already led, so use one or the other.");
                     });
+                    optional_heading_controls(ui, s, &mut next);
                     ui.horizontal(|ui| {
                         let response = ui
                             .add_enabled(
@@ -1279,7 +1327,7 @@ impl ChadApp {
                                     .suffix(" ms")
                                     .text("Prediction lead"),
                             )
-                            .on_hover_text("Predicts this much further ahead than the solve time, to hide part of the remaining output delay. 0 ms is the safest setting; larger leads overshoot more when you stop suddenly.")
+                            .on_hover_text("Advances each tracker's own rotation by this much to offset latency. Joint positions are not led: they come from the body model at the current time, and SteamVR extrapolates them from the sent velocity. If 'Send angular velocity to SteamVR' is also on, SteamVR extrapolates rotation as well, so use one or the other. 0 ms is the safest setting; larger leads overshoot more when you stop suddenly.")
                             .on_disabled_hover_text("Turn on motion prediction to use a lead.");
                         self.prediction_lead_dirty |= response.changed();
                         // Each change re-validates and saves settings: commit
@@ -1292,6 +1340,60 @@ impl ChadApp {
                             self.prediction_lead_dirty = false;
                             if self.prediction_lead_ms.is_finite() {
                                 next.prediction_lead_ms = self.prediction_lead_ms.clamp(0., 30.);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let range = EstimatorSettings::FOOT_LOCK_TOLERANCE_RANGE;
+                        let response = ui
+                            .add_enabled(
+                                next.leg_ik,
+                                egui::Slider::new(&mut self.foot_lock_tolerance, range.clone())
+                                    .step_by(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix("×")
+                                    .text("Foot lock tolerance"),
+                            )
+                            .on_hover_text(foot_lock_tolerance_help())
+                            .on_disabled_hover_text("Turn on Contact-aware legs to use it.");
+                        self.foot_lock_tolerance_dirty |= response.changed();
+                        if self.foot_lock_tolerance_dirty
+                            && (response.drag_stopped()
+                                || response.lost_focus()
+                                || (!response.dragged() && !response.has_focus()))
+                        {
+                            self.foot_lock_tolerance_dirty = false;
+                            if self.foot_lock_tolerance.is_finite() {
+                                next.foot_lock_tolerance = self
+                                    .foot_lock_tolerance
+                                    .clamp(*range.start(), *range.end());
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let range = EstimatorSettings::FOOT_PLANT_STICKINESS_RANGE;
+                        let response = ui
+                            .add_enabled(
+                                next.leg_ik,
+                                egui::Slider::new(&mut self.foot_plant_stickiness, range.clone())
+                                    .step_by(0.1)
+                                    .fixed_decimals(1)
+                                    .suffix("×")
+                                    .text("Foot planting"),
+                            )
+                            .on_hover_text(FOOT_PLANTING_HELP)
+                            .on_disabled_hover_text("Turn on Contact-aware legs to use it.");
+                        self.foot_plant_stickiness_dirty |= response.changed();
+                        if self.foot_plant_stickiness_dirty
+                            && (response.drag_stopped()
+                                || response.lost_focus()
+                                || (!response.dragged() && !response.has_focus()))
+                        {
+                            self.foot_plant_stickiness_dirty = false;
+                            if self.foot_plant_stickiness.is_finite() {
+                                next.foot_plant_stickiness = self
+                                    .foot_plant_stickiness
+                                    .clamp(*range.start(), *range.end());
                             }
                         }
                     });
@@ -1313,6 +1415,7 @@ impl ChadApp {
                     }
                 });
                 small(ui, &estimator_summary(s));
+                optional_heading_diagnostics(ui, s);
             });
     }
 
@@ -1644,38 +1747,30 @@ fn limits_detail(preview: bool) -> &'static str {
     }
 }
 
-/// The segment's current blocker in plain words.
-fn motion_segment_hint(segment: &MotionSegmentStatus) -> String {
-    if segment.ready {
-        return "ready".into();
+/// Extra movement steps, shown only when optional trackers are assigned.
+fn optional_movement_instructions(feet: bool, arms: bool) -> Option<String> {
+    let mut steps = Vec::new();
+    if feet {
+        steps.push("during each knee lift let the foot hang relaxed with the toes pointing down");
     }
-    let Some(blocker) = segment.blockers.first() else {
-        return "keep moving".into();
-    };
-    match blocker.gate {
-        MotionGate::NotStarted => "waiting to start".into(),
-        MotionGate::NoData => "no data from this tracker".into(),
-        MotionGate::Stale => "tracker data stopped".into(),
-        MotionGate::Excitation => match segment.role {
-            Role::Chest => "tilt further: bow deeper".into(),
-            Role::Hip => "tilt further: push the hips back".into(),
-            Role::LeftThigh | Role::RightThigh => "tilt further: lift the knee higher".into(),
-            _ => "tilt further: bend the knee forward".into(),
-        },
-        MotionGate::Planarity => "keep it in one plane".into(),
-        MotionGate::OneSidedness => "bend one way only, no swinging".into(),
-        MotionGate::Repeatability if segment.repeatability_degrees.is_none() => {
-            "wait: checking consistency".into()
-        }
-        MotionGate::Repeatability => "repeat the same movement".into(),
-        MotionGate::ModelResidual => "forward and back only, not sideways".into(),
-        MotionGate::Stability => "keep going: still settling".into(),
-        MotionGate::KneeHyperextension => "knee bends backward: check assignment".into(),
-        MotionGate::KneeAxis => "thigh and calf disagree: face one way".into(),
-        MotionGate::KneeUnchecked => "wait: checking the knee".into(),
-        MotionGate::BodyTurn => "you turned: face one way".into(),
-        MotionGate::Reference => "no forward reference".into(),
+    if arms {
+        steps.push("standing upright (not during the bow), raise both arms straight forward to about shoulder height, twice");
     }
+    if steps.is_empty() {
+        return None;
+    }
+    let mut neutral = Vec::new();
+    if feet {
+        neutral.push("feet flat and pointing straight ahead");
+    }
+    if arms {
+        neutral.push("arms hanging relaxed at your sides");
+    }
+    Some(format!(
+        "Optional trackers (experimental, validated on synthetic data only): {}. At neutral keep {}. They never block the six required trackers; one not solved stays uncalibrated (foot inferred from the shin, no elbow tracker).",
+        steps.join("; "),
+        neutral.join(" and ")
+    ))
 }
 
 fn motion_role_label(role: Role) -> &'static str {
@@ -1686,8 +1781,305 @@ fn motion_role_label(role: Role) -> &'static str {
         Role::RightThigh => "R thigh",
         Role::LeftCalf => "L calf",
         Role::RightCalf => "R calf",
-        _ => "Other",
+        Role::LeftFoot => "Left foot",
+        Role::RightFoot => "Right foot",
+        Role::LeftUpperArm => "Left upper arm",
+        Role::RightUpperArm => "Right upper arm",
     }
+}
+
+/// The three optional-tracker heading switches, each with one sentence on
+/// what it does and an annotation when it cannot act.
+fn optional_heading_controls(ui: &mut egui::Ui, s: &Snapshot, next: &mut EstimatorSettings) {
+    let (feet, arms) = optional_assigned(s);
+    ui.add_space(4.);
+    ui.label(
+        RichText::new("Optional trackers · heading")
+            .small()
+            .strong(),
+    );
+    for line in optional_heading_switch_lines(s, next) {
+        let enabled = match line.switch {
+            OptionalSwitch::Foot => feet,
+            OptionalSwitch::FootAnchor => feet && next.foot_heading,
+            OptionalSwitch::Arm => arms,
+        };
+        let (value, label, help) = match line.switch {
+            OptionalSwitch::Foot => (
+                &mut next.foot_heading,
+                "Foot heading from the ankle",
+                FOOT_HEADING_HELP,
+            ),
+            OptionalSwitch::FootAnchor => (
+                &mut next.foot_anchor,
+                "Planted foot anchors the shin",
+                FOOT_ANCHOR_HELP,
+            ),
+            OptionalSwitch::Arm => (
+                &mut next.arm_heading,
+                "Upper-arm heading from the hand",
+                ARM_HEADING_HELP,
+            ),
+        };
+        ui.add_enabled(enabled, egui::Checkbox::new(value, label))
+            .on_hover_text(help)
+            .on_disabled_hover_text(line.note.unwrap_or(help));
+        small(ui, line.sentence);
+        if let Some(note) = line.note {
+            ui.label(RichText::new(note).small().italics().color(AMBER));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OptionalSwitch {
+    Foot,
+    FootAnchor,
+    Arm,
+}
+
+struct OptionalSwitchLine {
+    switch: OptionalSwitch,
+    /// One honest sentence on what the switch does.
+    sentence: &'static str,
+    /// Why it cannot act right now, if so.
+    note: Option<&'static str>,
+}
+
+const FOOT_HEADING_HELP: &str = "Foot IMUs have no magnetometer, so their heading drifts. The ankle is treated as a hinge about the shin's sideways axis: when the foot's sideways axis points elsewhere than the shin's, the foot is turned slowly toward the shin (outside a few degrees left for toe-out). A foot that disagrees with its shin by a lot, or bends beyond the anatomical range, is not trusted: the inferred foot is shown until it agrees again. This also re-aligns a foot tracker that restarted. Assumption, not measurement: a foot held turned against the shin is slowly drawn back. Synthetic validation only.";
+const FOOT_ANCHOR_HELP: &str = "While the contact gate holds a foot planted and its IMU is not turning, any slow change of its heading is treated as drift and cancelled; after a short settle, that foot's heading becomes the reference for its shin inside the stance heading filter, which through the knee, pelvis and chest priors steadies the rest of the body. A foot turning fast is never treated as planted. Needs Foot heading from the ankle, the stance heading filter and a live headset. A slow pivot on the spot is mistaken for drift, and a wrong planted guess freezes a moving foot's heading. This adds a low-drift reference; it does not eliminate drift, which is not demonstrated on a worn body.";
+const ARM_HEADING_HELP: &str = "With a fresh hand or controller position that has moved recently, the elbow should sit one forearm length from the wrist; the upper arm's heading is turned slowly until it does. Without hand tracking, or with the hand at rest or out of reach, nothing changes. An elbow far from the hand is shown with reduced confidence, never removed: the controller may simply not be in the hand. Wrong arm lengths bias the elbow heading. Synthetic validation only.";
+
+/// What each optional heading switch says, with an annotation when it
+/// cannot act (no tracker, prerequisite off, no headset or hands).
+fn optional_heading_switch_lines(
+    s: &Snapshot,
+    next: &EstimatorSettings,
+) -> [OptionalSwitchLine; 3] {
+    let (feet, arms) = optional_assigned(s);
+    let live_headset = s.hmd_connected && !s.desktop_session;
+    let hands = s.hands_connected.iter().any(|h| *h);
+    [
+        OptionalSwitchLine {
+            switch: OptionalSwitch::Foot,
+            sentence: "Turns each foot tracker slowly toward its shin's hinge axis and stops trusting a foot that disagrees too much (experimental).",
+            note: (!feet).then_some("No foot tracker assigned: does nothing."),
+        },
+        OptionalSwitchLine {
+            switch: OptionalSwitch::FootAnchor,
+            sentence: "Holds a planted, still foot's heading and lets it steady its shin's heading in the stance filter: a low-drift reference, not proven to remove drift.",
+            note: if !feet {
+                Some("No foot tracker assigned: does nothing.")
+            } else if !next.foot_heading {
+                Some("Needs Foot heading from the ankle.")
+            } else if !next.stance_heading {
+                Some(
+                    "Only the hold and contact veto act: anchoring the shin needs the stance heading filter.",
+                )
+            } else if !live_headset {
+                Some("Only the hold and contact veto act: anchoring the shin needs a live headset.")
+            } else {
+                None
+            },
+        },
+        OptionalSwitchLine {
+            switch: OptionalSwitch::Arm,
+            sentence: "Turns each upper-arm tracker slowly so the elbow stays one forearm from the tracked hand (experimental).",
+            note: if !arms {
+                Some("No upper-arm tracker assigned: does nothing.")
+            } else if !hands {
+                Some("No hand or controller tracked: nothing to correct against.")
+            } else {
+                None
+            },
+        },
+    ]
+}
+
+/// Plain words for an `OptionalHeadingDiagnostic::status` key; an unknown
+/// key is shown as it is.
+fn optional_heading_status_text(key: &str) -> std::borrow::Cow<'_, str> {
+    let text = match key {
+        "disabled" => "off",
+        "not_calibrated" => "not calibrated by movement yet",
+        "stale_or_missing_inputs" => "waiting for fresh data",
+        "firmware_held_input_is_not_new_motion_evidence" => {
+            "paused: tracker reports a held orientation"
+        }
+        "invalid_geometry" => "paused: geometry unusable this frame",
+        "poor_joint_axis_geometry" => "paused: ankle axis too steep to compare",
+        "high_acceleration_constraint_unreliable" => "paused: moving too hard to trust",
+        "within_anatomical_deadband" => "agrees with the shin",
+        "holding_planted_heading" => "planted: heading held",
+        "settling_anchor" => "planted: settling",
+        "anchoring_calf" => "planted: anchoring the shin",
+        "reacquiring_heading" => "re-aligning to the shin",
+        "experimental_hinge_correction" => "slowly turning toward the shin",
+        "waiting_for_next_frame" => "waiting for the next frame",
+        "no_hand_anchor" => "no hand tracked: left alone",
+        "hand_at_rest_not_trusted" => "hand at rest: not used",
+        "hand_out_of_reach" => "hand out of reach: ignored",
+        "large_residual_hand_or_mounting_ambiguous" => "elbow far from the hand",
+        "within_deadband" => "agrees with the hand",
+        "poor_geometry" => "arm pose says nothing about heading",
+        "experimental_hand_correction" => "slowly turning toward the hand",
+        other => return std::borrow::Cow::Borrowed(other),
+    };
+    std::borrow::Cow::Borrowed(text)
+}
+
+/// One optional tracker's diagnostics line plus its badges.
+#[derive(Debug, PartialEq)]
+struct OptionalHeadingLine {
+    text: String,
+    badges: Vec<&'static str>,
+}
+
+fn optional_heading_lines(s: &Snapshot) -> Vec<OptionalHeadingLine> {
+    let mut lines = Vec::new();
+    for d in &s.estimator.optional_heading {
+        let foot = matches!(d.role, Role::LeftFoot | Role::RightFoot);
+        let residual = if d.residual == 0.0 || !d.residual.is_finite() {
+            "n/a".to_owned()
+        } else if foot {
+            format!("{:+.1}°", d.residual)
+        } else {
+            format!("{:+.1} cm", d.residual)
+        };
+        let total = if d.total_degrees.is_finite() {
+            format!("{:+.1}°", d.total_degrees)
+        } else {
+            "n/a".to_owned()
+        };
+        let mut badges = Vec::new();
+        if d.guarded {
+            badges.push(if foot {
+                "not trusted — using inferred foot"
+            } else {
+                "elbow disagrees with hand"
+            });
+        }
+        if d.anchored {
+            badges.push("planted — anchoring the shin");
+        }
+        lines.push(OptionalHeadingLine {
+            text: format!(
+                "{} · {} · residual {residual} · total {total}",
+                motion_role_label(d.role),
+                optional_heading_status_text(&d.status)
+            ),
+            badges,
+        });
+    }
+    let (feet, _) = optional_assigned(s);
+    if feet && s.estimator_settings.foot_anchor && s.estimator_settings.stance_heading {
+        let ankle = &s.estimator.stance.priors.ankle;
+        let side = |p: &tracking_core::stance_heading::PriorDiagnostic| {
+            format!(
+                "{}{} updates",
+                if p.active { "active · " } else { "" },
+                p.updates
+            )
+        };
+        lines.push(OptionalHeadingLine {
+            text: format!(
+                "Ankle prior (stance filter) · L {} · R {}",
+                side(&ankle[0]),
+                side(&ankle[1])
+            ),
+            badges: Vec::new(),
+        });
+    }
+    lines
+}
+
+/// Compact per-role state of the optional heading corrections.
+fn optional_heading_diagnostics(ui: &mut egui::Ui, s: &Snapshot) {
+    let lines = optional_heading_lines(s);
+    if lines.is_empty() {
+        return;
+    }
+    ui.add_space(4.);
+    ui.label(RichText::new("Optional trackers · state").small().strong())
+        .on_hover_text("Residual: foot, the ankle-hinge disagreement with the shin in degrees; upper arm, how far the elbow is from one forearm length to the hand in centimetres. Total: heading this layer has turned the tracker since the last calibration. Model self-consistency only, not tracking accuracy.");
+    for line in lines {
+        ui.horizontal_wrapped(|ui| {
+            small(ui, &line.text);
+            for text in &line.badges {
+                badge(
+                    ui,
+                    text,
+                    if text.starts_with("planted") {
+                        TEAL
+                    } else {
+                        AMBER
+                    },
+                );
+            }
+        });
+    }
+}
+
+/// (feet, upper arms) assigned among the optional roles.
+fn optional_assigned(s: &Snapshot) -> (bool, bool) {
+    let assigned = |roles: [&str; 2]| {
+        s.trackers
+            .iter()
+            .any(|t| t.role.as_deref().is_some_and(|role| roles.contains(&role)))
+    };
+    (
+        assigned(["left_foot", "right_foot"]),
+        assigned(["left_upper_arm", "right_upper_arm"]),
+    )
+}
+
+const OPTIONAL_ROLE_IDS: [&str; 4] = [
+    "left_foot",
+    "right_foot",
+    "left_upper_arm",
+    "right_upper_arm",
+];
+
+/// Direction state of an assigned tracker, from the core's manual mount view.
+fn direction_state(s: &Snapshot, role: &str) -> Option<bool> {
+    s.manual_mounts
+        .iter()
+        .find(|mount| mount.role == role)
+        .map(|mount| mount.confirmed)
+}
+
+/// One-line summary of the optional trackers for the 10-point setup check.
+fn optional_summary(s: &Snapshot) -> Option<String> {
+    let assigned: Vec<&str> = OPTIONAL_ROLE_IDS
+        .into_iter()
+        .filter(|role| s.trackers.iter().any(|t| t.role.as_deref() == Some(*role)))
+        .collect();
+    if assigned.is_empty() {
+        return None;
+    }
+    let fresh = assigned
+        .iter()
+        .filter(|role| {
+            s.trackers
+                .iter()
+                .any(|t| t.role.as_deref() == Some(**role) && t.eligible_for_calibration)
+        })
+        .count();
+    let confirmed: Vec<&str> = assigned
+        .iter()
+        .filter(|role| direction_state(s, role) == Some(true))
+        .map(|role| body_role_label(role))
+        .collect();
+    Some(format!(
+        "Optional trackers: {}/4 assigned, {fresh} with fresh data, {} direction-confirmed{}. Not required; an unconfirmed foot is inferred from the shin and an unconfirmed upper arm publishes no elbow tracker.",
+        assigned.len(),
+        confirmed.len(),
+        if confirmed.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", confirmed.join(", "))
+        }
+    ))
 }
 
 fn reference_name(reference: MotionReference) -> &'static str {
@@ -1735,8 +2127,18 @@ fn motion_progress(ui: &mut egui::Ui, s: &Snapshot) {
         .num_columns(3)
         .spacing(egui::vec2(8., 4.))
         .show(ui, |ui| {
-            for segment in &status.segments {
-                ui.label(RichText::new(motion_role_label(segment.role)).small());
+            let rows = status
+                .segments
+                .iter()
+                .map(|segment| (segment, false))
+                .chain(status.optional_segments.iter().map(|segment| (segment, true)));
+            for (segment, optional) in rows {
+                if optional {
+                    ui.label(RichText::new(motion_role_label(segment.role)).small().italics())
+                        .on_hover_text("Optional tracker: never blocks the six required ones. If it is not ready when calibration finishes, it stays uncalibrated.");
+                } else {
+                    ui.label(RichText::new(motion_role_label(segment.role)).small());
+                }
                 let progress = if segment.progress.is_finite() {
                     segment.progress.clamp(0., 1.)
                 } else {
@@ -1746,21 +2148,38 @@ fn motion_progress(ui: &mut egui::Ui, s: &Snapshot) {
                     egui::ProgressBar::new(progress)
                         .desired_width(110.)
                         .desired_height(10.)
-                        .fill(if segment.ready { TEAL } else { AMBER }),
+                        .fill(if segment.ready {
+                            TEAL
+                        } else if optional {
+                            MUTED
+                        } else {
+                            AMBER
+                        }),
                 );
                 let detail = segment
                     .blockers
                     .first()
                     .map_or("Ready.", |blocker| blocker.message.as_str());
+                let hint = voice_prompts::segment_hint(segment);
                 ui.label(
-                    RichText::new(motion_segment_hint(segment))
-                        .small()
-                        .color(if segment.ready { TEAL } else { MUTED }),
+                    RichText::new(if optional {
+                        format!("optional · {hint}")
+                    } else {
+                        hint
+                    })
+                    .small()
+                    .color(if segment.ready { TEAL } else { MUTED }),
                 )
                 .on_hover_text(detail);
                 ui.end_row();
             }
         });
+    if !status.optional_segments.is_empty() && status.ready && !status.optional_ready() {
+        small(
+            ui,
+            "The six required trackers are ready. Calibration waits for the optional trackers until shortly before the time limit, then finishes without the ones still missing.",
+        );
+    }
     for blocker in &status.blockers {
         if blocker.gate != MotionGate::NotStarted {
             hint(ui, &blocker.message, AMBER);
@@ -2165,7 +2584,7 @@ fn push_contact_rows(rows: &mut Vec<EstimatorRow>, s: &Snapshot) {
         rows.push(EstimatorRow {
             name: PHASE[f],
             value: phase_name(contact.phase).to_owned(),
-            help: "Inferred from ankle motion, not measured: swing is moving, settling is slowing down, planted is treated as standing still. A wrong guess is possible; this is a hypothesis, not ground truth.",
+            help: "Inferred from ankle motion, not measured: swing is moving, settling is slowing down, planted is treated as standing still. This is the heading filter's contact gate; the foot lock has a stricter one (see the foot lock rows). A wrong guess is possible; this is a hypothesis, not ground truth.",
         });
         rows.push(EstimatorRow {
             name: SPEED[f],
@@ -2220,21 +2639,50 @@ fn push_leg_ik_rows(rows: &mut Vec<EstimatorRow>, s: &Snapshot) {
         rows.push(EstimatorRow {
             name: LOCK[f],
             value: format!(
-                "{} · error {} cm · flat {}",
-                if ik.foot_locked[f] { "locked" } else { "free" },
+                "{} · gate {} · error {} cm · flat {}",
+                match (ik.anchored[f], ik.foot_locked[f]) {
+                    (true, true) => "anchored, pinned",
+                    (true, false) => "anchored, not pinned",
+                    (false, _) => "free",
+                },
+                phase_name(e.lock_contacts[f].phase),
                 finite(ik.lock_error_m[f] * 100., 1),
                 finite(ik.flat_weight[f], 2)
             ),
-            help: "Whether the ankle is held on its planted anchor, how far the leg chain says the ankle would be from that anchor (cm), and the flat-foot blend (0 follows the calf, 1 fully flat). The error is the model's own inconsistency, not tracking accuracy.",
+            help: "Whether the foot is anchored (the hips follow it; in double support the heading filter's gate keeps both feet anchored) and pinned (the ankle is held on its anchor and the foot shown flat; that follows the foot lock's gate), the foot lock's own contact gate (stricter than the heading filter's: swing, settling or planted), how far the leg chain says the ankle would be from that anchor (cm), and the flat-foot blend (0 follows the calf, 1 fully flat). The error is the model's own inconsistency, not tracking accuracy.",
         });
     }
     let c = ik.root_correction;
     let magnitude = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
     rows.push(EstimatorRow {
         name: "Hip root correction",
-        value: format!("{} cm", finite(magnitude * 100., 1)),
-        help: "How far leg IK moved the hips to stay consistent with the planted feet. A large value means the leg chain and the foot anchors disagree; it is not a measured error.",
+        value: format!(
+            "{} cm{}",
+            finite(magnitude * 100., 1),
+            if ik.root_limited { " · limited" } else { "" }
+        ),
+        help: "How far leg IK moved the hips to stay consistent with the planted feet. A large value means the leg chain and the foot anchors disagree; it is not a measured error. \"Limited\" means the correction hit its limit and the foot lock takes the rest.",
     });
+}
+
+/// Hover text of the foot planting slider. "1.4×" is about the ratio of the
+/// stance gate (the foot lock's gate before 2026-11-17) to the foot-lock gate;
+/// a UI test pins it to the defaults.
+const FOOT_PLANTING_HELP: &str = "How readily a foot counts as planted for the foot lock (the ankle pin and the flat foot). In double support the hips stay anchored to both feet by the drift correction's gate regardless. Lower: feet lift off more easily and take longer to count as planted. Higher: feet plant sooner and stay planted through more movement. 1.4× is about how it behaved before 2026-11-17. Very low values can let standing feet un-plant during upper-body movement, which brings leg jitter back. Does not change the drift correction, which keeps its own contact gate. A tuning preference, not a validated accuracy setting.";
+
+/// Hover text of the foot lock tolerance slider, with the 1.0× radii taken
+/// from the leg IK defaults.
+fn foot_lock_tolerance_help() -> String {
+    let defaults = tracking_core::leg_ik::LegIkConfig::default();
+    format!(
+        "How far the body model may disagree with a planted foot before the lock lets go \
+         (Foot planting decides when a foot counts as planted). \
+         Lower: feet release sooner and slide more. Higher: feet stay planted longer, and a \
+         wrongly planted foot is held further before it releases. 1.0× = about {:.0} cm for \
+         one foot, {:.0} cm between two. A tuning preference, not a validated accuracy setting.",
+        defaults.lock_break_m * 100.0,
+        defaults.anchor_pair_break_m * 100.0
+    )
 }
 
 /// Heading correction of largest magnitude in degrees; `None` if none is finite.
@@ -2890,6 +3338,51 @@ mod identification_ui_tests {
     use super::*;
 
     #[test]
+    fn foot_planting_help_quotes_the_former_gate_ratio() {
+        use tracking_core::contact::ContactConfig;
+        // "1.4×" ≈ how much stickier the stance gate (the lock's gate before
+        // 2026-11-17) is than the foot-lock gate, on every scaled threshold.
+        let (old, lock) = (ContactConfig::default(), ContactConfig::foot_lock());
+        let ratios = [
+            old.enter_speed_mps / lock.enter_speed_mps,
+            old.enter_height_m / lock.enter_height_m,
+            old.enter_yaw_rate_dps / lock.enter_yaw_rate_dps,
+            lock.settle_secs / old.settle_secs,
+            old.exit_speed_mps / lock.exit_speed_mps,
+            old.exit_height_m / lock.exit_height_m,
+            old.exit_yaw_rate_dps / lock.exit_yaw_rate_dps,
+            old.exit_vertical_speed_mps / lock.exit_vertical_speed_mps,
+            old.max_planted_yaw_degrees / lock.max_planted_yaw_degrees,
+        ];
+        // Each ratio is 1.33–1.5; their geometric mean is about 1.4.
+        let mut log_sum = 0.0_f32;
+        for ratio in ratios {
+            assert!((1.3..1.51).contains(&ratio), "{ratio}");
+            log_sum += ratio.ln();
+        }
+        let mean = (log_sum / ratios.len() as f32).exp();
+        assert!((1.35..1.45).contains(&mean), "{mean}");
+        assert!(FOOT_PLANTING_HELP.contains("1.4× is about how it behaved before 2026-11-17"));
+        assert!(FOOT_PLANTING_HELP.contains("not a validated accuracy setting"));
+        let range = EstimatorSettings::FOOT_PLANT_STICKINESS_RANGE;
+        assert_eq!((*range.start(), *range.end()), (0.5, 2.0));
+    }
+
+    #[test]
+    fn foot_lock_tolerance_help_quotes_the_default_radii() {
+        // The 1.0× figures come from the leg IK defaults; this fails if those
+        // defaults change without the wording being checked.
+        let help = foot_lock_tolerance_help();
+        assert!(
+            help.contains("about 7 cm for one foot, 10 cm between two"),
+            "{help}"
+        );
+        assert!(help.contains("not a validated accuracy setting"));
+        let range = EstimatorSettings::FOOT_LOCK_TOLERANCE_RANGE;
+        assert_eq!((*range.start(), *range.end()), (0.5, 2.0));
+    }
+
+    #[test]
     fn facing_cue_distinguishes_preview_live_and_latched_heading() {
         let mut snapshot = Snapshot {
             desktop_session: true,
@@ -2973,6 +3466,8 @@ mod identification_ui_tests {
         snapshot.estimator.contacts[0].phase = ContactPhase::Planted;
         snapshot.estimator.contacts[1].phase = ContactPhase::Settling;
         snapshot.estimator.leg_ik.lock_error_m[0] = 0.013;
+        snapshot.estimator.lock_contacts[0].phase = ContactPhase::Settling;
+        snapshot.estimator.leg_ik.anchored[0] = true;
         let rows = estimator_rows(&snapshot);
         let thigh = rows
             .iter()
@@ -2998,7 +3493,7 @@ mod identification_ui_tests {
                 .find(|r| r.name == "L foot lock")
                 .unwrap()
                 .value
-                .contains("error 1.3 cm")
+                .contains("anchored, not pinned · gate settling · error 1.3 cm")
         );
         assert!(estimator_summary(&snapshot).contains("1 planted"));
         assert!(estimator_summary(&snapshot).contains("3.4°"));
@@ -3079,5 +3574,201 @@ mod identification_ui_tests {
         assert_eq!(clean.candidate_id(), Some("moving"));
         snapshot.trackers[0].transport_invalidated = true;
         assert!(!clean.candidate_still_connected(&identification_observations(&snapshot)));
+    }
+}
+
+#[cfg(test)]
+mod optional_tracker_ui_tests {
+    use super::*;
+    use crate::model::ManualMountView;
+
+    fn tracker(id: &str, role: &str, fresh: bool) -> TrackerView {
+        TrackerView {
+            id: id.into(),
+            role: Some(role.into()),
+            eligible_for_calibration: fresh,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn optional_roles_have_proper_labels_and_instructions_only_when_assigned() {
+        for role in Role::ALL {
+            assert_ne!(motion_role_label(role), "Other");
+        }
+        assert_eq!(motion_role_label(Role::LeftUpperArm), "Left upper arm");
+        assert_eq!(optional_movement_instructions(false, false), None);
+        let feet = optional_movement_instructions(true, false).unwrap();
+        assert!(feet.contains("toes pointing down") && feet.contains("pointing straight ahead"));
+        assert!(!feet.contains("arms"));
+        let arms = optional_movement_instructions(false, true).unwrap();
+        assert!(
+            arms.contains("raise both arms straight forward")
+                && arms.contains("not during the bow")
+        );
+        assert!(arms.contains("synthetic data only"));
+    }
+
+    #[test]
+    fn optional_summary_counts_assigned_fresh_and_confirmed_trackers() {
+        let mut s = Snapshot {
+            trackers: vec![tracker("a", "chest", true)],
+            ..Default::default()
+        };
+        assert_eq!(optional_summary(&s), None);
+        assert_eq!(optional_assigned(&s), (false, false));
+        s.trackers.push(tracker("b", "left_foot", true));
+        s.trackers.push(tracker("c", "right_upper_arm", false));
+        s.manual_mounts = vec![
+            ManualMountView {
+                role: "left_foot".into(),
+                confirmed: true,
+                ..Default::default()
+            },
+            ManualMountView {
+                role: "right_upper_arm".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(optional_assigned(&s), (true, true));
+        let text = optional_summary(&s).unwrap();
+        assert!(
+            text.starts_with("Optional trackers: 2/4 assigned, 1 with fresh data, 1 direction-confirmed (Left foot)."),
+            "{text}"
+        );
+        assert_eq!(direction_state(&s, "right_upper_arm"), Some(false));
+        assert_eq!(direction_state(&s, "right_foot"), None);
+    }
+
+    #[test]
+    fn every_optional_heading_status_key_has_plain_words() {
+        // Every snake_case literal of the core module is a status key.
+        let source = include_str!("../../tracking-core/src/optional_heading.rs");
+        let keys: Vec<&str> = source
+            .split('"')
+            .skip(1)
+            .step_by(2)
+            .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .collect();
+        assert!(keys.len() >= 15, "{keys:?}");
+        for key in keys {
+            let text = optional_heading_status_text(key);
+            assert_ne!(text, key, "no plain words for {key}");
+            assert!(!text.contains('_'), "{text}");
+        }
+        assert_eq!(optional_heading_status_text("some_new_key"), "some_new_key");
+    }
+
+    #[test]
+    fn optional_heading_lines_show_units_badges_and_the_ankle_prior() {
+        use tracking_core::optional_heading::OptionalHeadingDiagnostic;
+        let diagnostic =
+            |role, status: &str, residual, guarded, anchored| OptionalHeadingDiagnostic {
+                role,
+                status: status.into(),
+                residual,
+                applied_degrees: 0.0,
+                total_degrees: 1.5,
+                guarded,
+                anchored,
+            };
+        let mut s = Snapshot {
+            trackers: vec![tracker("a", "chest", true)],
+            ..Default::default()
+        };
+        assert!(optional_heading_lines(&s).is_empty());
+        s.trackers.push(tracker("b", "left_foot", true));
+        s.trackers.push(tracker("c", "right_upper_arm", true));
+        s.estimator_settings = EstimatorSettings::default();
+        s.estimator.optional_heading = vec![
+            diagnostic(Role::LeftFoot, "anchoring_calf", 2.0, false, true),
+            diagnostic(Role::RightFoot, "reacquiring_heading", -30.0, true, false),
+            diagnostic(
+                Role::RightUpperArm,
+                "large_residual_hand_or_mounting_ambiguous",
+                30.0,
+                true,
+                false,
+            ),
+            diagnostic(Role::LeftUpperArm, "disabled", 0.0, false, false),
+        ];
+        s.estimator.stance.priors.ankle[0].updates = 7;
+        s.estimator.stance.priors.ankle[0].active = true;
+        let lines = optional_heading_lines(&s);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[0].text,
+            "Left foot · planted: anchoring the shin · residual +2.0° · total +1.5°"
+        );
+        assert_eq!(lines[0].badges, vec!["planted — anchoring the shin"]);
+        assert_eq!(lines[1].badges, vec!["not trusted — using inferred foot"]);
+        assert!(
+            lines[2].text.contains("residual +30.0 cm"),
+            "{}",
+            lines[2].text
+        );
+        assert_eq!(lines[2].badges, vec!["elbow disagrees with hand"]);
+        assert!(
+            lines[3].text.contains("off · residual n/a"),
+            "{}",
+            lines[3].text
+        );
+        assert_eq!(
+            lines[4].text,
+            "Ankle prior (stance filter) · L active · 7 updates · R 0 updates"
+        );
+        // Without the stance filter the ankle prior cannot act: not shown.
+        s.estimator_settings.stance_heading = false;
+        assert_eq!(optional_heading_lines(&s).len(), 4);
+        s.estimator.optional_heading[0].total_degrees = f32::NAN;
+        assert!(optional_heading_lines(&s)[0].text.ends_with("total n/a"));
+    }
+
+    #[test]
+    fn optional_heading_switches_say_when_they_cannot_act() {
+        let mut s = Snapshot::default();
+        let settings = EstimatorSettings::default();
+        let lines = optional_heading_switch_lines(&s, &settings);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.note.is_some_and(|n| n.starts_with("No ")))
+        );
+        s.trackers = vec![
+            tracker("b", "left_foot", true),
+            tracker("c", "left_upper_arm", true),
+        ];
+        // Desktop / no headset: the foot anchor works only partly; no hands.
+        let lines = optional_heading_switch_lines(&s, &settings);
+        assert_eq!(lines[0].note, None);
+        assert!(lines[1].note.unwrap().contains("live headset"));
+        assert!(lines[2].note.unwrap().contains("No hand"));
+        s.hmd_connected = true;
+        s.hands_connected = [false, true];
+        let lines = optional_heading_switch_lines(&s, &settings);
+        assert!(lines.iter().all(|l| l.note.is_none()));
+        let no_stance = EstimatorSettings {
+            stance_heading: false,
+            ..settings
+        };
+        assert!(
+            optional_heading_switch_lines(&s, &no_stance)[1]
+                .note
+                .unwrap()
+                .contains("stance heading filter")
+        );
+        let no_foot = EstimatorSettings {
+            foot_heading: false,
+            ..settings
+        };
+        assert_eq!(
+            optional_heading_switch_lines(&s, &no_foot)[1].note,
+            Some("Needs Foot heading from the ankle.")
+        );
+        // Honest wording: nothing claims drift is removed.
+        for line in optional_heading_switch_lines(&s, &settings) {
+            assert!(!line.sentence.contains("eliminat"), "{}", line.sentence);
+        }
+        assert!(FOOT_ANCHOR_HELP.contains("does not eliminate drift"));
     }
 }

@@ -14,6 +14,7 @@ pub mod heading_shadow;
 pub mod leg_ik;
 pub mod manual_mounting;
 pub mod motion_calibration;
+pub mod optional_heading;
 pub mod prediction;
 pub mod preview_motion;
 pub mod stance_heading;
@@ -208,13 +209,23 @@ pub struct EstimatorConfig {
     /// flat un-instrumented foot. Changes inferred positions (and the
     /// orientation of feet without a foot IMU) only. Synthetic validation only.
     pub enable_leg_ik: bool,
-    /// Stationary-foot hypothesis thresholds used by both layers above.
+    /// Stationary-foot gate for the stance heading filter's evidence.
     #[serde(default)]
     pub contact: contact::ContactConfig,
+    /// Stationary-foot gate for the leg IK foot lock (since 2026-11-17; less
+    /// sticky than `contact`: feet lift off more easily and plant later).
+    /// Recordings and profiles without it load with
+    /// [`contact::ContactConfig::foot_lock`].
+    #[serde(default = "contact::ContactConfig::foot_lock")]
+    pub lock_contact: contact::ContactConfig,
     #[serde(default)]
     pub stance: stance_heading::StanceHeadingConfig,
     #[serde(default)]
     pub leg_ik: leg_ik::LegIkConfig,
+    /// Heading correction, planted-foot anchor and plausibility guards for
+    /// foot and upper-arm IMUs (`optional_heading`). Synthetic validation only.
+    #[serde(default)]
+    pub optional_heading: optional_heading::OptionalHeadingConfig,
 }
 
 impl Default for EstimatorConfig {
@@ -228,8 +239,10 @@ impl Default for EstimatorConfig {
             enable_stance_heading: false,
             enable_leg_ik: false,
             contact: contact::ContactConfig::default(),
+            lock_contact: contact::ContactConfig::foot_lock(),
             stance: stance_heading::StanceHeadingConfig::default(),
             leg_ik: leg_ik::LegIkConfig::default(),
+            optional_heading: optional_heading::OptionalHeadingConfig::default(),
         }
     }
 }
@@ -261,6 +274,7 @@ impl EstimatorConfig {
             return Err(CoreError("Invalid angular-rate configuration".into()));
         }
         validate_contact_config(&self.contact)?;
+        validate_contact_config(&self.lock_contact)?;
         validate_stance_config(&self.stance)?;
         // The solver sanitises on its own; a configuration that sanitising
         // would change (nonfinite, negative or out of range) is rejected here.
@@ -427,6 +441,9 @@ pub struct EstimatorStatus {
     pub contact_torso_allowance_mps: f32,
     /// Both feet were in contact and not moving relative to each other.
     pub double_support: bool,
+    /// Stationary-foot hypotheses of the foot-lock gate (`lock_contact`) after
+    /// this frame's releases; all `swing` while leg IK is off or not live.
+    pub lock_contacts: [contact::FootContact; 2],
     /// Leg IK produced the published leg/torso positions in this frame.
     pub leg_ik_active: bool,
     /// Leg IK diagnostics; `status` is `disabled` when it did not run.
@@ -434,6 +451,10 @@ pub struct EstimatorStatus {
     /// Support-foot floor correction applied before contacts and leg IK;
     /// `active` is false when leg IK did not run.
     pub support_floor: leg_ik::SupportFloorDiagnostics,
+    /// Heading correction and guards of each assigned foot and upper-arm IMU
+    /// in this frame; empty with six trackers.
+    #[serde(default)]
+    pub optional_heading: Vec<optional_heading::OptionalHeadingDiagnostic>,
 }
 
 impl Default for EstimatorStatus {
@@ -453,9 +474,11 @@ impl Default for EstimatorStatus {
             contact_speed_allowance_mps: [0.0; 2],
             contact_torso_allowance_mps: 0.0,
             double_support: false,
+            lock_contacts: [contact::FootContact::default(); 2],
             leg_ik_active: false,
             leg_ik: idle_leg_ik_diagnostics(),
             support_floor: leg_ik::SupportFloorDiagnostics::default(),
+            optional_heading: Vec::new(),
         }
     }
 }
@@ -463,12 +486,14 @@ impl Default for EstimatorStatus {
 fn idle_leg_ik_diagnostics() -> leg_ik::LegIkDiagnostics {
     leg_ik::LegIkDiagnostics {
         foot_locked: [false; 2],
+        anchored: [false; 2],
         lock_error_m: [0.0; 2],
         release_requests: [false; 2],
         root_correction: [0.0; 3],
         flat_weight: [0.0; 2],
         lock_break_m: 0.0,
         root_max_m: 0.0,
+        root_limited: false,
         status: leg_ik::LegIkStatus::Disabled,
     }
 }
@@ -766,7 +791,13 @@ const TARGET_SLOTS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Segment {
+    /// The chain rotation: extrapolated to the solve time only (age
+    /// compensation). Every position, contact, filter and IK input uses it.
     rotation: Quat,
+    /// The rotation published on the segment's own target: `rotation`
+    /// advanced further by the prediction lead when the sample is fresh and has
+    /// a live rate, else `rotation` itself.
+    published_rotation: Quat,
     confidence: f32,
     valid: bool,
     held: bool,
@@ -780,6 +811,7 @@ impl Default for Segment {
     fn default() -> Self {
         Self {
             rotation: Quat::IDENTITY,
+            published_rotation: Quat::IDENTITY,
             confidence: 0.0,
             valid: false,
             held: false,
@@ -859,9 +891,12 @@ pub struct TrackingCore {
     last_headset_gap_secs: f32,
     /// Stationary-foot hypotheses shared by the stance filter and leg IK.
     contact: contact::ContactTracker,
+    /// Foot-lock gate; runs only while leg IK runs.
+    lock_contact: contact::ContactTracker,
     /// Owns the per-`Role::CORE` stance yaw correction, applied as an extra
     /// left world yaw: alignment + dynamic `yaw` + stance correction.
     stance: stance_heading::StanceHeadingFilter,
+    optional_heading: optional_heading::OptionalHeadingState,
     /// Vertical support-foot floor correction, part of the leg IK layer but
     /// applied before contacts so they and the anchors see the corrected ankles.
     support_floor: leg_ik::SupportFloor,
@@ -925,7 +960,9 @@ impl TrackingCore {
         config.validate()?;
         Ok(Self {
             contact: contact::ContactTracker::new(config.estimator.contact),
+            lock_contact: contact::ContactTracker::new(config.estimator.lock_contact),
             stance: stance_heading::StanceHeadingFilter::new(config.estimator.stance),
+            optional_heading: optional_heading::OptionalHeadingState::default(),
             support_floor: leg_ik::SupportFloor::new(config.estimator.leg_ik),
             leg_ik: leg_ik::LegIkSolver::new(config.estimator.leg_ik),
             head_velocity: head_velocity_estimator(),
@@ -981,10 +1018,12 @@ impl TrackingCore {
     /// corrections and their covariance stay valid.
     pub(crate) fn interrupt_stance_layers(&mut self) {
         self.contact.reset();
+        self.lock_contact.reset();
         self.support_floor.reset();
         self.leg_ik.reset();
         self.head_velocity.reset();
         self.stance.invalidate_history();
+        self.optional_heading.interrupt();
     }
 
     /// Calibration, assignment or mounting changed what the corrections were
@@ -992,10 +1031,12 @@ impl TrackingCore {
     /// the filter covariance to its initial value.
     pub(crate) fn reset_stance_layers(&mut self) {
         self.contact.reset();
+        self.lock_contact.reset();
         self.support_floor.reset();
         self.leg_ik.reset();
         self.head_velocity.reset();
         self.stance.reset();
+        self.optional_heading.reset();
     }
 
     /// The sensor `sensor_id` lost continuity (firmware hold revoked) or
@@ -1089,6 +1130,9 @@ impl TrackingCore {
         if old.contact != new.contact {
             self.contact = contact::ContactTracker::new(new.contact);
         }
+        if old.lock_contact != new.lock_contact {
+            self.lock_contact = contact::ContactTracker::new(new.lock_contact);
+        }
         if old.stance != new.stance {
             // New tuning: keep the corrections, restart covariance and history.
             let kept = self.stance.corrections();
@@ -1107,6 +1151,7 @@ impl TrackingCore {
         if !new.enable_leg_ik {
             self.leg_ik.reset();
             self.support_floor.reset();
+            self.lock_contact.reset();
         }
         if !new.enable_stance_heading && !new.enable_leg_ik {
             self.contact.reset();
@@ -1131,6 +1176,11 @@ impl TrackingCore {
             .retain(|role, _| self.assignments.get(role) == next.get(role));
         self.functional_roles
             .retain(|role| self.assignments.get(role) == next.get(role));
+        for role in motion_calibration::OPTIONAL_ROLES {
+            if self.assignments.get(&role) != next.get(&role) {
+                self.optional_heading.forget_role(role);
+            }
+        }
         if core_changed {
             self.calibrated = false;
             self.direction_session_valid = false;
@@ -1175,12 +1225,17 @@ impl TrackingCore {
         }
         let sequence = self.ingest_sequence + 1;
         let received_at_secs = sample.received_at_secs;
-        // Only measured quaternions of core-assigned sensors reach a movement
+        // Only measured quaternions of assigned sensors reach a movement
         // calibration; firmware-held tokens returned above never do.
         let motion_index = self.motion.as_ref().and_then(|_| {
             Role::CORE
                 .iter()
                 .position(|role| self.assignments.get(role) == Some(&sample.id))
+        });
+        let motion_optional = self.motion.as_ref().and_then(|_| {
+            motion_calibration::OPTIONAL_ROLES
+                .into_iter()
+                .find(|role| self.assignments.get(role) == Some(&sample.id))
         });
         if let Some(state) = self.samples.get_mut(&sample.id) {
             if sample.received_at_secs < state.last_evidence_at_secs {
@@ -1252,6 +1307,12 @@ impl TrackingCore {
             session
                 .calibrator
                 .observe_sensor(index, received_at_secs, q);
+        }
+        if let (Some(role), Some(session)) = (motion_optional, self.motion.as_mut()) {
+            // Unregistered optional roles are rejected by the calibrator.
+            session
+                .calibrator
+                .observe_optional(role, received_at_secs, q);
         }
         Ok(())
     }
@@ -1635,23 +1696,34 @@ impl TrackingCore {
         Ok(())
     }
 
-    /// Applies six solved forward alignments: mounting and initial heading
-    /// alignment per core role, dynamic yaw zeroed, functional roles set, and
-    /// every estimator layer that was estimated against the old alignment
-    /// reset. Shared by the skiing-pose and movement calibrations.
+    /// Applies solved forward alignments (always the six core roles; the
+    /// movement calibration may add feet and upper arms): mounting and
+    /// initial heading alignment per role, dynamic yaw zeroed, functional
+    /// roles set, and every estimator layer that was estimated against the
+    /// old alignment reset. Shared by the skiing-pose and movement
+    /// calibrations. An optional role that is not solved here keeps a
+    /// certification it already holds in this session (a mount preserved
+    /// through the neutral capture, or a manual confirmation since).
     fn commit_forward_alignments(
         &mut self,
         alignments: BTreeMap<Role, forward_calibration::ForwardAlignment>,
         used_hold: bool,
     ) {
+        let mut solved = BTreeSet::new();
         for (role, alignment) in alignments {
             self.mounting
                 .insert(role, Quat::from_array(alignment.mounting_xyzw));
             self.heading_alignment
                 .insert(role, alignment.heading_alignment_radians);
             self.yaw.insert(role, 0.0);
+            solved.insert(role);
         }
-        self.functional_roles = Role::CORE.into_iter().collect();
+        let session_valid = self.direction_session_valid;
+        self.functional_roles.retain(|role| {
+            session_valid && !Role::CORE.contains(role) && self.mounting.contains_key(role)
+        });
+        self.functional_roles.extend(Role::CORE);
+        self.functional_roles.extend(solved);
         self.preview_motion.reset();
         self.reset_stance_layers();
         self.manual_mounts.clear();
@@ -1738,6 +1810,15 @@ impl TrackingCore {
             neutral.heading_radians,
             neck,
         )?;
+        // Optional roles captured by this neutral, still on the same sensor,
+        // are solved alongside; they cannot block the six core roles.
+        for role in motion_calibration::OPTIONAL_ROLES {
+            if let Some((id, orientation)) = neutral.orientations.get(&role)
+                && self.assignments.get(&role) == Some(id)
+            {
+                calibrator.add_optional(role, *orientation)?;
+            }
+        }
         self.motion = Some(MotionSession {
             calibrator,
             live: neck.is_some(),
@@ -1799,12 +1880,29 @@ impl TrackingCore {
                 "Movement calibration reference is not finite".into(),
             ));
         }
-        let alignments = Role::CORE
+        let mut alignments = Role::CORE
             .into_iter()
             .zip(solution.alignments)
             .collect::<BTreeMap<_, _>>();
+        for (role, alignment) in solution.optional_alignments {
+            if neutral.orientations.get(&role).map(|(id, _)| id) == self.assignments.get(&role) {
+                alignments.insert(role, alignment);
+            }
+        }
+        // Roles not solved here (a kept optional certification) were aligned
+        // to the previous reference (the neutral headset yaw, or an earlier
+        // movement calibration's reference); follow the new one with the core.
+        let reference = wrap_angle(solution.reference_heading_radians);
+        if let Some(previous) = self.reference_heading {
+            let delta = wrap_angle(reference - previous);
+            for (role, alignment) in &mut self.heading_alignment {
+                if !alignments.contains_key(role) {
+                    *alignment = wrap_angle(*alignment + delta);
+                }
+            }
+        }
         self.commit_forward_alignments(alignments, false);
-        self.reference_heading = Some(wrap_angle(solution.reference_heading_radians));
+        self.reference_heading = Some(reference);
         if self.config.estimator.enable_stance_heading {
             let (torso, leg) = (MOTION_TORSO_SIGMA_DEGREES, MOTION_LEG_SIGMA_DEGREES);
             self.stance
@@ -2480,6 +2578,8 @@ impl TrackingCore {
         }
         let (head_live, head_position, head_rotation) = self.head_pose(&solve_anchors, now);
         let body_chain = self.body_chain(head_position, head_rotation, &segments);
+        let optional_heading =
+            self.correct_optional_heading(now, dt, &solve_anchors, body_chain.neck, &mut segments);
         let live = head_live && self.direction_calibrated() && !self.preview_calibration;
         // The raw (not extrapolated) headset sample for its velocity.
         let head_sample = usable_anchor(anchors.hmd.as_ref(), now, self.config.stale_after_secs)
@@ -2501,6 +2601,7 @@ impl TrackingCore {
             &segments,
             &body_chain,
         );
+        self.optional_heading.filter_active = layers.stance_active;
         let mut frame = self.build_frame(
             now,
             &solve_anchors,
@@ -2540,11 +2641,13 @@ impl TrackingCore {
             contact_speed_allowance_mps: self.contact.speed_allowance(),
             contact_torso_allowance_mps: self.contact.granted_torso_allowance(),
             double_support: self.contact.double_support(),
+            lock_contacts: self.lock_contact.contacts(),
             leg_ik_active: layers.ik.is_some(),
             leg_ik: layers
                 .ik
                 .map_or_else(idle_leg_ik_diagnostics, |ik| ik.diagnostics()),
             support_floor: layers.support_floor,
+            optional_heading,
         };
         frame.motion_calibration = self.published_motion_status(now);
         frame
@@ -2614,6 +2717,7 @@ impl TrackingCore {
         let (stance_on, ik_on) = (estimator.enable_stance_heading, estimator.enable_leg_ik);
         if !stance_on && !ik_on {
             self.contact.reset();
+            self.lock_contact.reset();
             self.support_floor.reset();
             self.leg_ik.reset();
             return idle;
@@ -2658,6 +2762,7 @@ impl TrackingCore {
             [0.0; 2]
         };
         self.contact.set_speed_allowance(allowance);
+        self.lock_contact.set_speed_allowance(allowance);
         let body = &self.config.anthropometrics;
         let (neck_to_chest, chest_to_hip) = (body.neck_to_chest_m, body.chest_to_hip_m);
         // Support-foot floor constraint (part of leg IK): a vertical translation
@@ -2714,6 +2819,22 @@ impl TrackingCore {
             chain::CALF.map(|i| rotations[i]),
             foot_present,
         );
+        // The foot lock has its own, less sticky gate (`lock_contact`); it sees
+        // the same ankles, allowances and torso motion.
+        if ik_on {
+            self.lock_contact.set_torso_motion(
+                swing(Role::Chest).max(swing(Role::Hip)),
+                neck_to_chest + chest_to_hip,
+            );
+            self.lock_contact.update(
+                now,
+                floor_ankles,
+                chain::CALF.map(|i| rotations[i]),
+                foot_present,
+            );
+        } else {
+            self.lock_contact.reset();
+        }
         let mut stance_active = false;
         if stance_on {
             let output = self.stance.step(&stance_heading::StanceHeadingInput {
@@ -2726,9 +2847,11 @@ impl TrackingCore {
                 planted: self.contact.contacts().map(|c| c.planted()),
                 angular_speed: Role::CORE.map(|role| segments[&role].angular_velocity.length()),
             });
+            // The filter judged the foot not stationary: neither gate keeps it.
             for (foot, release) in output.release_requests.into_iter().enumerate() {
                 if release {
                     self.contact.force_release(foot, now);
+                    self.lock_contact.force_release(foot, now);
                 }
             }
             stance_active = true;
@@ -2739,6 +2862,16 @@ impl TrackingCore {
                 self.direction_certified_optional(role)
                     .then(|| segments[&role].rotation)
             });
+            // The foot-lock gate pins an ankle; a foot is anchored (the pelvis
+            // follows it) while pinned or, with `double_support_anchor_enabled`,
+            // while the stance gate holds both feet planted. So in double
+            // support a released pin does not hand the pelvis back to the
+            // head-down chain. A single foot is anchored only while pinned:
+            // at gain 1 a lone anchor pins the ankle through the pelvis.
+            let pinned = self.lock_contact.contacts().map(|c| c.planted());
+            let stance_double = self.contact.contacts().iter().all(|c| c.planted())
+                && self.config.estimator.leg_ik.double_support_anchor_enabled;
+            let planted = [0, 1].map(|s| pinned[s] || stance_double);
             let output = self.leg_ik.solve(&leg_ik::LegIkInput {
                 at_secs: now,
                 neck: body_chain.neck,
@@ -2753,7 +2886,8 @@ impl TrackingCore {
                 thigh_rotations: chain::THIGH.map(|i| rotations[i]),
                 calf_rotations: chain::CALF.map(|i| rotations[i]),
                 measured_foot_rotations,
-                planted: self.contact.contacts().map(|c| c.planted()),
+                planted,
+                pinned,
                 neck_to_chest_m: body.neck_to_chest_m,
                 chest_to_hip_m: body.chest_to_hip_m,
                 hip_width_m: body.hip_width_m,
@@ -2762,9 +2896,12 @@ impl TrackingCore {
                 ankle_to_sole_m: body.ankle_to_sole_m,
                 enabled: true,
             });
+            // A lock or pair break releases the foot in both gates, so the
+            // stance filter keeps today's coupling to the lock.
             for (foot, release) in output.release_requests.into_iter().enumerate() {
                 if release {
                     self.contact.force_release(foot, now);
+                    self.lock_contact.force_release(foot, now);
                 }
             }
             // Held, unavailable or passthrough output is never published.
@@ -2789,6 +2926,7 @@ impl TrackingCore {
         self.assignments.contains_key(&role)
             && self.direction_session_valid
             && self.functional_roles.contains(&role)
+            && !self.optional_heading.foot_suppressed(role)
     }
 
     /// Linear velocity from the final published positions; zero (and a reset
@@ -3142,7 +3280,10 @@ impl TrackingCore {
         let kept = self.stance.corrections();
         self.stance.set_corrections(kept);
         self.contact.reset();
+        self.lock_contact.reset();
         self.leg_ik.reset();
+        // A held foot heading was captured under the old yaw.
+        self.optional_heading.drop_holds();
         self.recovery = RecoveryState::Applied { at_secs: now };
     }
 
@@ -3155,7 +3296,11 @@ impl TrackingCore {
     }
 
     /// With `predict`, prediction enabled and a fresh measured (not held)
-    /// sample, the orientation is extrapolated along the measured angular rate.
+    /// sample, the orientation is extrapolated along the measured angular rate
+    /// to the solve time (`rotation`). The prediction lead advances only
+    /// `published_rotation`, never the chain: a head-down chain that mixed led
+    /// sensors with an un-led headset would displace every joint below a moving
+    /// sensor by lever × rate × lead without forecasting the body.
     fn segment_at(&self, role: Role, now: f64, predict: bool) -> Segment {
         let Some(id) = self.assignments.get(&role) else {
             return Segment::default();
@@ -3177,12 +3322,14 @@ impl TrackingCore {
             Vec3::ZERO
         };
         let estimator = &self.config.estimator;
-        let predicted = (predict && estimator.enable_prediction && world_rate != Vec3::ZERO)
-            .then(|| {
-                state
-                    .rate
-                    .extrapolate(now, f64::from(estimator.prediction_lead_secs))
-            })
+        let extrapolating = predict && estimator.enable_prediction && world_rate != Vec3::ZERO;
+        let predicted = extrapolating
+            .then(|| state.rate.extrapolate(now, 0.0))
+            .flatten()
+            .filter(|q| q.is_finite());
+        let lead = f64::from(estimator.prediction_lead_secs);
+        let led = (predicted.is_some() && lead > 0.0)
+            .then(|| state.rate.extrapolate(now, lead))
             .flatten()
             .filter(|q| q.is_finite());
         // Total left world yaw: initial alignment + dynamic (recovery, legacy
@@ -3193,6 +3340,7 @@ impl TrackingCore {
                 + self.stance_correction(role),
         );
         let rotation = (world_yaw * predicted.unwrap_or(latest) * mount).normalize();
+        let published_rotation = led.map_or(rotation, |q| (world_yaw * q * mount).normalize());
         // The rate is a left (reference-frame) increment: only the left world
         // yaw rotates it; the right-hand mounting factor does not.
         let angular_velocity = world_yaw * world_rate;
@@ -3222,6 +3370,7 @@ impl TrackingCore {
         };
         Segment {
             rotation,
+            published_rotation,
             confidence,
             valid,
             held,
@@ -3364,6 +3513,8 @@ impl TrackingCore {
             thigh,
             Segment {
                 rotation: (Quat::from_rotation_y(step * 0.5) * upper.rotation).normalize(),
+                published_rotation: (Quat::from_rotation_y(step * 0.5) * upper.published_rotation)
+                    .normalize(),
                 ..upper
             },
         );
@@ -3371,6 +3522,8 @@ impl TrackingCore {
             calf,
             Segment {
                 rotation: (Quat::from_rotation_y(-step * 0.5) * lower.rotation).normalize(),
+                published_rotation: (Quat::from_rotation_y(-step * 0.5) * lower.published_rotation)
+                    .normalize(),
                 ..lower
             },
         );
@@ -3453,7 +3606,7 @@ impl TrackingCore {
                 TargetRole::Chest,
                 chest_position,
                 &chest,
-                chest.rotation,
+                chest.published_rotation,
                 orientation_evidence(chest),
                 chest_confidence,
                 chest_valid,
@@ -3462,7 +3615,7 @@ impl TrackingCore {
                 TargetRole::Waist,
                 hip_position,
                 &hip,
-                hip.rotation,
+                hip.published_rotation,
                 orientation_evidence(hip),
                 hip_confidence,
                 hip_valid,
@@ -3581,7 +3734,7 @@ impl TrackingCore {
                 knee_target,
                 knee_position,
                 &thigh,
-                thigh.rotation,
+                thigh.published_rotation,
                 orientation_evidence(thigh),
                 knee_confidence,
                 knee_valid,
@@ -3590,7 +3743,13 @@ impl TrackingCore {
                 foot_target,
                 foot_position,
                 &foot_owner,
-                foot_rotation,
+                // A measured foot IMU publishes its led rotation; an inferred
+                // foot (calf or flat-foot blend) is never led.
+                if has_foot {
+                    foot.published_rotation
+                } else {
+                    foot_rotation
+                },
                 if has_foot {
                     orientation_evidence(foot)
                 } else {
@@ -3626,9 +3785,16 @@ impl TrackingCore {
             let shoulder = neck_position
                 + chest.rotation * Vec3::new(sign * body.shoulder_width_m * 0.5, -0.035, 0.0);
             let arm = segments[&arm_role];
-            let measured_arm = self.assignments.contains_key(&arm_role)
-                && self.direction_session_valid
-                && self.functional_roles.contains(&arm_role);
+            let measured_arm = self.direction_certified_optional(arm_role);
+            // An elbow that disagrees with the hand anchor is kept but demoted.
+            let arm_trust = if self.optional_heading.arm_inconsistent(arm_role) {
+                self.config
+                    .estimator
+                    .optional_heading
+                    .arm_inconsistent_confidence
+            } else {
+                1.0
+            };
             let hand_anchor = usable_anchor(hand, now, self.config.stale_after_secs);
             let hand_position = hand_anchor.map(|h| Vec3::from_array(h.position));
             let (elbow, elbow_confidence, elbow_valid) = if measured_arm {
@@ -3636,7 +3802,7 @@ impl TrackingCore {
                 (
                     shoulder - arm.rotation * Vec3::Y * body.upper_arm_length_m,
                     if valid {
-                        chest_confidence.min(arm.confidence) * 0.9
+                        chest_confidence.min(arm.confidence) * 0.9 * arm_trust
                     } else {
                         0.0
                     },
@@ -3694,7 +3860,7 @@ impl TrackingCore {
                     elbow_target,
                     elbow,
                     &arm,
-                    arm.rotation,
+                    arm.published_rotation,
                     orientation_evidence(arm),
                     elbow_confidence,
                     elbow_valid,
@@ -3880,6 +4046,7 @@ impl TrackingConfig {
                 "Joint residual limit must exceed deadband".into(),
             ));
         }
+        self.estimator.optional_heading.validate()?;
         self.estimator.validate()
     }
 }

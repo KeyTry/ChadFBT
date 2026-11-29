@@ -32,9 +32,14 @@ tracker's heading has drifted.
 - Receives Wi-Fi trackers over the SlimeVR firmware protocol (UDP 6969). No SlimeVR Server needed;
   the firmware on the trackers stays as it is.
 - Estimates a body from six trackers (chest, hip, both thighs, both calves) plus the headset.
-  Foot and upper-arm trackers are optional.
+  Foot and upper-arm trackers are optional (up to 10). Calibration by movement can now also
+  solve them with a few extra movements; this is experimental and validated on synthetic data
+  only, and 10-tracker use has not been tried on a worn body or in SteamVR/VRChat. Optional
+  trackers get their own guards: an implausible foot falls back to the inferred foot, an elbow
+  that disagrees with the hand is shown with lower confidence, and a restarted optional tracker
+  no longer voids the whole calibration.
 - Publishes hip, chest, knee and foot trackers to SteamVR through its own OpenVR driver, or to
-  VRChat over OSC.
+  VRChat over OSC. Elbow trackers appear only once an upper-arm tracker is calibrated.
 - Runs as one native window (Rust, egui) with a tray icon. No browser, web server, cloud service
   or telemetry. Profiles and recordings stay on your machine.
 
@@ -103,7 +108,7 @@ them produces better tracking is an open question.
 | Feet without foot trackers | Rotate with the shin | Flat while planted with the shin near upright |
 | Calibration | Held I-pose and ski pose (a step-based method is in progress upstream) | Stand, then any forward-bending movement; ski pose kept as a fallback |
 | Latency handling | No pose age sent; velocity off by default | Arrival timestamps, extrapolation to solve time, velocity and pose age sent |
-| Scope | Many tracker counts, boards, platforms and languages | Windows, SteamVR, one six-tracker layout |
+| Scope | Many tracker counts, boards, platforms and languages | Windows, SteamVR, one six-tracker core layout with optional feet and upper arms (up to 10; the optional ones not yet tried on a worn body) |
 
 None of the ideas is new on its own. Using an absolute position reference through a kinematic
 chain to observe heading is established in legged-robot odometry and position-aided inertial
@@ -126,7 +131,14 @@ capture; the combination used here is described, with its prior art, in the
   treated as a squat and pulled down, and genuinely grounded seated feet can float when the
   body model is wrong.
   [Seated and lying investigation](docs/research/seated-ik-investigation.md).
-- Feet have no trackers by default, so ankle movement is inferred.
+- Feet have no trackers by default, so ankle movement is inferred. Optional foot and upper-arm
+  trackers are calibrated by movement only in synthetic tests so far. Their heading is held by
+  experimental layers that are also synthetic-only: a foot follows its shin's ankle hinge and,
+  while planted and still, holds its heading and anchors the shin in the stance heading filter;
+  an upper arm follows the tracked hand. These add a lower-drift reference; they do not
+  eliminate drift (a foot still drifts during swing, an arm without hand tracking is not
+  corrected), and the absolute reference remains the headset. Nothing about them is verified on
+  a worn body. [Optional tracker heading](docs/research/optional-heading.md).
 
 ## Getting started
 

@@ -15,16 +15,17 @@ Open `dist/ChadFBT/chadfbt.exe` after building the portable bundle. Keep the hel
 
 1. Close other tracker servers using UDP 6969. Turn on the trackers on the same reachable local network.
 2. Start SteamVR through your normal headset streaming software, before or after ChadFBT. ChadFBT connects by itself as soon as SteamVR is running and reconnects quietly whenever SteamVR exits and returns (Steam Link, for example, shuts SteamVR down after 30 s of an idle headset); it never starts SteamVR itself. The **output mode** (Tracking output, saved in the profile) is **Auto** by default: with a worn headset the app runs live and sends to SteamVR as soon as the calibration is valid for live use; without one it shows the desktop preview. It switches both ways by itself. **SteamVR** and **VRChat OSC** are live only (they wait for a headset); **Desktop only** ignores the headset and sends nothing.
-3. Assign the six physical sensor roles: chest, hip, left/right thigh and left/right calf. Use **Identify a tracker by movement**: choose a body location, rotate only its tracker during a three-second capture, then explicitly confirm the highlighted match. [Identification guide](TRACKER-IDENTIFICATION.md). Optional foot and upper-arm sensors have separate roles. These sensor roles are distinct from SteamVR output target roles.
+3. Assign the six physical sensor roles: chest, hip, left/right thigh and left/right calf. Use **Identify a tracker by movement**: choose a body location, rotate only its tracker during a three-second capture, then explicitly confirm the highlighted match. [Identification guide](TRACKER-IDENTIFICATION.md). Optional foot and upper-arm sensors (up to 10 trackers in all) have separate roles; they are never required. Each assigned tracker's card shows whether its direction is currently confirmed, and step 5 summarises the optional ones ("Optional trackers: 2/4 assigned, 2 with fresh data, 1 direction-confirmed"), so a 10-tracker setup can be checked at a glance. These sensor roles are distinct from SteamVR output target roles.
 4. Set standing **eye height**, measured from the floor to the eyes, rather than total body height. Setup displays the current valid headset height in SteamVR's standing space and its difference from the configured value. **Use current headset height** is an explicit action for when you are standing upright with the headset worn; an incorrect Quest/SteamVR floor level must be corrected before using that reading. The current UI scales default body proportions; a future guided body measurement stage is planned. Per-segment dimensions are stored in the profile. With **Update eye height from the headset at each live neutral capture** (on by default) a live neutral capture first adopts the headset height averaged over its stable window when it differs from the saved eye height by more than 1.5 cm and stays within the live height tolerance (±0.20 m by default); body dimensions are rescaled as with the explicit button, and a change over 5 cm is announced ("Height updated."). The new height is applied only if that capture passes, so a rejected capture leaves height and calibration unchanged.
 5. **Calibrate by movement (experimental; primary).** Click **Calibrate by movement (3 s)**, then use the **three-second countdown** to stand upright with feet under the hips, arms relaxed, and head facing forward with the torso. Keep still: the neutral capture allows up to three additional seconds for stable valid inputs (live mode also requires the fresh, valid headset pose, exactly as before). At the next tone, move: **bow forward once as if greeting someone, then lift each knee twice (or do two slow squats)**. Keep facing the same direction, knees pointing forward, no twisting; you do not need to hold any pose. Setup shows a progress bar and the current blocker in plain words for each of the six segments (chest, hip, both thighs, both calves), warnings such as a turn during the procedure or suspected swapped trackers, and in live mode the headset forward diagnostics. The calibration finishes by itself once every segment has stayed ready for half a second (and at least three seconds of movement have passed), with a success tone. If it is not ready within 30 seconds, a failure tone and a message list each blocking segment's reason; the neutral capture is kept, so **Try movement again** repeats only the movement. A valid neutral from the last five minutes can also be reused directly with **Start at the movement step**. Cancel works at every stage. **Spoken guidance** (setting next to **Test sound**: *Voice + tones*, *Tones only* or *Silent*) tells you the goal of each step for when you cannot see the screen: "Calibration. Stand straight and still." → "Now bow forward, then lift each knee twice." → while moving, at most every five seconds, what is still missing ("Bow a little deeper.", "Lift your left knee higher.", "Keep facing the same way.") → "Calibration complete.", or on timeout what blocked it ("Calibration did not finish: hip needs more forward bend."). The tones remain as punctuation. Speech uses Windows speech synthesis (an installed Microsoft voice) on the Windows default audio device, on its own thread; if no voice is available the tones play instead and Setup says so. Use **Test sound** (a tone plus a spoken sentence) to check routing and volume before putting on the headset; whether it reaches the headset depends on how your streaming software routes the Windows default device. First calibration depends on the user's neutral-pose assertion: unknown mounting cannot independently prove anatomical uprightness. [Method, gates and limits](research/motion-calibration.md).
+   **Optional feet and upper arms (experimental; synthetic data only).** When foot or upper-arm trackers are assigned and captured by the neutral pose, the same calibration also solves them, and Setup adds the extra steps: at neutral keep the feet flat and pointing straight ahead and the arms hanging relaxed at your sides; during each knee lift let the foot hang relaxed with the toes pointing down; and, standing upright (not during the bow; arm movement is ignored while the chest is tilted more than 10°), raise both arms straight forward to about shoulder height, twice. Their progress rows appear below the six, marked *optional*, and the spoken guidance adds "Let each foot hang, toes down." / "Then, upright, raise both arms forward twice." and, once the six are ready, what an optional tracker still misses ("Lift your left knee and let the foot hang.", "Stand upright and raise both arms forward."). Optional trackers never block or fail the six: with any registered the movement window is 45 s instead of 30 s, the calibration waits for them while the six are ready, and from one second before the limit it finishes with the six (ready for the usual half second) plus whichever optional trackers are ready. The success message and the spoken result name each optional tracker that was not calibrated and why; an uncalibrated foot keeps its orientation inferred from the shin, and an uncalibrated upper arm publishes no elbow tracker. Repeat the movement step to add it. An optional tracker calibrated earlier in the same session keeps that calibration when a later one does not re-solve it. If the six are not ready at the limit, the calibration fails exactly as with six trackers. Nothing about 10-tracker use has been verified on a worn body or in SteamVR/VRChat.
    What it cannot detect: a sideways lean of a segment looks exactly like a different tracker direction (with a headset only a sideways torso lean is exposed, by the neck's movement); knees or toes pointing outward during squats bias the leg directions by several degrees (about 5–16° in synthetic tests). With a live headset the stance heading filter, if enabled, starts with widened uncertainty after this calibration so ordinary movement can refine those leg headings; desktop preview has no such correction. With a headset, forward comes from the neck's movement during the bow fused with the headset direction at neutral, so the head does not have to face exactly the same way as the torso. Everything here is validated on synthetic data only, not on a worn body.
-6. **Fallback: held skiing pose.** **Use held skiing pose instead** switches Setup (persistently) to the original two-step flow: **Calibrate neutral pose (3 s)**, then **Calibrate forward bend (3 s)** while facing the same direction: feet flat and parallel, knees forward, hips back, with torso and pelvis leaning forward into a comfortable skiing pose. Your pelvis can tilt less than your chest; matching angles are not required. After the three-second countdown, there are up to ten seconds to settle, and small sway is allowed. This second observation identifies each core tracker's bend axis; an upright reset or HMD heading alone cannot separate arbitrary mounting from independent IMU yaw. Follow the per-segment blocker if there is insufficient tilt. Sideways bends can look like different mounting angles. [Math and limitations](research/functional-mounting.md). **Calibrate by movement instead** switches back.
+6. **Fallback: held skiing pose.** **Use held skiing pose instead** switches Setup (persistently) to the original two-step flow: **Calibrate neutral pose (3 s)**, then **Calibrate forward bend (3 s)** while facing the same direction: feet flat and parallel, knees forward, hips back, with torso and pelvis leaning forward into a comfortable skiing pose. Your pelvis can tilt less than your chest; matching angles are not required. After the three-second countdown, there are up to ten seconds to settle, and small sway is allowed. This second observation identifies each core tracker's bend axis (only the six core trackers: feet stay flat in this pose, so optional foot and upper-arm trackers need **Calibrate by movement** or manual confirmation, and the success message names those still unconfirmed); an upright reset or HMD heading alone cannot separate arbitrary mounting from independent IMU yaw. Follow the per-segment blocker if there is insufficient tilt. Sideways bends can look like different mounting angles. [Math and limitations](research/functional-mounting.md). **Calibrate by movement instead** switches back.
 7. Return upright and inspect bends and turns in the 3D view. The floor arrow shows the preview or captured calibration direction; orbiting the camera does not change tracking. **Behind** is useful for comparing your left/right limbs without a face-to-face view. Once a live calibration is complete, Auto (or SteamVR) mode sends to SteamVR without a further step; assign the virtual tracker body roles in SteamVR, then perform VRChat's own avatar FBT calibration.
 
 **Desktop and VR.** A calibration started while no worn headset is available (Auto without a headset, or **Desktop only**) is a desktop calibration: choose a physical direction and keep facing it through the neutral capture and the movement; the app maps it to the preview arrow. In desktop preview nothing can detect a sideways lean, and nothing corrects a knees-out bias afterwards. A desktop calibration carries over to VR without repeating the procedure: when a worn headset appears (any mode except Desktop only) you hear "Headset found. Stand straight and look ahead."; once you stand upright and still for about a second, legs and torso facing the same way, the app rotates the whole calibration so the torso faces where the headset looks ("Aligned.") and live output can start. Like a live neutral capture this assumes the head faces the same way as the torso; the stance heading filter starts with widened uncertainty afterwards. A calibration made live stays valid when the headset disappears (the body is shown as desktop preview) and is live again when it returns. A headset lying on the desk does not count as worn until its height is within 45 cm of the eye height, so it does not take Auto out of desktop preview. **Estimate body movement (experimental)** uses leg kinematics and possible supporting-foot contact to estimate root displacement in desktop preview, including lowering the body during a squat. It is enabled by default in the app and can be disabled for the original fixed-reference comparison. These contact assumptions can be wrong; movement without informative leg motion and jumps are not fully observable. Calibration resets estimated displacement and recenters the camera. Desktop preview poses never authorize live VR output. Merely showing or hiding the 3D view does not change tracking mode.
 
-**Advanced · manual mounting fallback** lets you select any assigned tracker, adjust bend direction while preserving neutral, or use the local X/Y/Z gizmo for physical mounting trim. The physical trim may change neutral tilt. Apply and test actual movement, then explicitly confirm each tracker; Undo and Reset are local to the selected tracker. This is a secondary user-asserted alignment path, not an automatic pose measurement. Movement and skiing-pose calibration currently solve the six core roles; optional foot/upper-arm mounts need manual confirmation before they can supply measured segment orientations.
+**Advanced · manual mounting fallback** lets you select any assigned tracker, adjust bend direction while preserving neutral, or use the local X/Y/Z gizmo for physical mounting trim. The physical trim may change neutral tilt. Apply and test actual movement, then explicitly confirm each tracker; Undo and Reset are local to the selected tracker. This is a secondary user-asserted alignment path, not an automatic pose measurement. Movement calibration solves the six core roles and, when their extra movements succeed, the optional foot and upper-arm trackers; the skiing pose solves only the six core roles. An optional tracker that neither solved must be confirmed here before it supplies measured segment orientations. The tracker list marks each entry *confirmed* or *not confirmed* and *(optional)*.
 
 If distributing the bundle to another installation, register its driver with `driver/registration.ps1 -Action install`. SteamVR must have `steamvr.activateMultipleDrivers=true` to accept these devices alongside another headset driver. The development installation was registered and this setting was enabled with a backup; see [validation notes](VALIDATION.md). Avoid simultaneously emitting duplicate body targets from multiple tracking applications.
 
@@ -32,19 +33,19 @@ If distributing the bundle to another installation, register its driver with `dr
 
 The driver can be registered while no virtual trackers are visible: it adds a tracker to SteamVR only when the app first sends a valid pose for it, so trackers the app cannot drive (such as elbows without upper-arm sensors) never appear. **Desktop only** or **VRChat OSC** mode, a running calibration countdown or capture, incomplete neutral/direction calibration, a desktop calibration not yet aligned to the headset, or a missing valid headset anchor means no valid body poses are published to SteamVR. The Tracking output line says what the mode is doing ("Auto: live in SteamVR", "Auto: desktop preview (no headset)", "Auto: waiting to align with headset"). Finish a calibration (by movement, or neutral plus skiing pose; desktop calibrations are aligned automatically); then assign the virtual tracker roles in SteamVR (or with `--assign-core-roles`, below).
 
-SteamVR-side events never clear the calibration. A new helper session (SteamVR restarted), a change of SteamVR's raw-to-standing transform (driver restart, switching between controllers and hand tracking, relocalisation, recenter), headset gaps and hands or controllers appearing or disappearing are all routine. What decides is whether the headset's standing-space pose stayed physically continuous: within plausible head motion for the elapsed time nothing changes; a jump (a recenter) rotates the calibration by the jump's yaw, using the transform's exact yaw when it agrees with the jump. After a gap longer than 2 s (SteamVR restarted, headset idle) the calibration is kept on the assumption that the same headset in the same room reports the same standing space; the stance heading filter starts with wider uncertainty and you hear once "Tracking resumed. If the body faces the wrong way, double tap to reset heading." Only an assigned tracker that really rebooted clears the calibration ("A tracker restarted. Triple tap to calibrate."). None of this has been exercised yet against a real SteamVR restart, input-mode switch or recenter; see [validation notes](VALIDATION.md). A tracker that has appeared is reported out of range at its last valid position when its pose is lost, and disconnected when the app stops sending for more than 1 s; how SteamVR and VRChat display those states has not been checked live. Missing or grey trackers alone do not establish that the driver failed to load.
+SteamVR-side events never clear the calibration. A new helper session (SteamVR restarted), a change of SteamVR's raw-to-standing transform (driver restart, switching between controllers and hand tracking, relocalisation, recenter), headset gaps and hands or controllers appearing or disappearing are all routine. What decides is whether the headset's standing-space pose stayed physically continuous: within plausible head motion for the elapsed time nothing changes; a jump (a recenter) rotates the calibration by the jump's yaw, using the transform's exact yaw when it agrees with the jump. After a gap longer than 2 s (SteamVR restarted, headset idle) the calibration is kept on the assumption that the same headset in the same room reports the same standing space; the stance heading filter starts with wider uncertainty and you hear once "Tracking resumed. If the body faces the wrong way, double tap to reset heading." Only an assigned chest, hip, thigh or calf tracker that really rebooted clears the calibration ("A tracker restarted. Triple tap to calibrate."); a rebooted foot or upper-arm tracker affects only itself (see [Optional trackers: heading and guards](#optional-trackers-heading-and-guards)). None of this has been exercised yet against a real SteamVR restart, input-mode switch or recenter; see [validation notes](VALIDATION.md). A tracker that has appeared is reported out of range at its last valid position when its pose is lost, and disconnected when the app stops sending for more than 1 s; how SteamVR and VRChat display those states has not been checked live. Missing or grey trackers alone do not establish that the driver failed to load.
 
 Calibration results are displayed in Setup. A live-calibration height rejection reports the actual headset height, configured eye height and permitted range. With a 1.60 m setting and the default 0.20 m tolerance, for example, the permitted headset height is 1.40–1.80 m. Leaning toward the desktop to press the button can move the headset outside that range; the countdown gives time to return upright. If the live reading remains wrong when standing, check the eye-height setting and Quest/SteamVR floor alignment rather than widening the gate. Desktop preview does not require a headset or pass through this live-headset gate.
 
 For read-only integration diagnostics while SteamVR is already running, `chadfbt-anchors.exe --inspect` prints standing-space HMD height and presence/validity of the eight ChadFBT output slots. It sends no tracker poses and does not start SteamVR. Slot names describe the driver's serial identities, not verified SteamVR body-role assignments.
 
-`chadfbt-anchors.exe --assign-core-roles` explicitly assigns the six core virtual trackers to Waist, Chest, Left/Right Foot and Left/Right Knee through SteamVR's settings API, then reads the values back. SteamVR must already be running. Other devices and elbow roles are preserved. This is a setup command; normal app startup and `--inspect` do not change roles. A partial failure reports which writes succeeded and exits with an error.
+`chadfbt-anchors.exe --assign-core-roles` explicitly assigns the six core virtual trackers to Waist, Chest, Left/Right Foot and Left/Right Knee through SteamVR's settings API, then reads the values back. SteamVR must already be running. Other devices and elbow roles are preserved: it does not assign the elbow trackers, which appear in SteamVR only once an upper-arm tracker is calibrated and must be given their roles in SteamVR by hand. This is a setup command; normal app startup and `--inspect` do not change roles. A partial failure reports which writes succeeded and exits with an error.
 
 ## Estimator layers (experimental)
 
 The **Estimator · experimental** section (below the 3D view, under the recovery and recording controls) has one switch
-per layer, plus the **Prediction lead** slider and the older **Experimental drift correction**
-checkbox. The layers are checked by synthetic regressions and replays only; none is a
+per layer, plus the **Prediction lead**, **Foot lock tolerance** and **Foot planting** sliders
+and the older **Experimental drift correction** checkbox. The layers are checked by synthetic regressions and replays only; none is a
 demonstrated accuracy result on a worn body. Switches are saved in the profile and cannot be
 changed during a calibration countdown or capture. Design, equations and limits:
 [stance-anchored estimator](research/stance-anchored-estimator.md); synthetic results:
@@ -52,8 +53,9 @@ changed during a calibration countdown or capture. Design, equations and limits:
 
 What can be switched where:
 
-- **In the app:** each layer as a whole (the six checkboxes below), the prediction lead and the
-  legacy drift correction.
+- **In the app:** each layer as a whole (the six checkboxes below, plus the three
+  *Optional trackers · heading* switches), the prediction lead, the foot lock tolerance, foot
+  planting and the legacy drift correction.
 - **Only when replaying a recording** (`--replay FILE --dump OUT --estimator JSON`, see
   [Recordings and diagnostics](#recordings-and-diagnostics)): the parts inside a layer and their
   tuning. For Contact-aware legs these are `leg_ik.root_correction_enabled`,
@@ -63,7 +65,7 @@ What can be switched where:
   `support_thigh_zero_tilt_rad` to π or more, the squat rule by setting
   `squat_bow_start_tilt_rad` and `squat_bow_full_tilt_rad` above π/2, and the measured
   knee-angle guard by a large `knee_flex_slack_rad` (π). The stance filter's and the contact
-  detector's settings are under `stance` and `contact`.
+  detector's settings are under `stance` and `contact`. The optional tracker heading layers' tuning is under `optional_heading` (for example `{"optional_heading":{"enable_foot_anchor":false}}`).
 - **No switch at all:** the backward-lean rule (pull-down budget and lock limits), the fade-out
   for gaps the budget cannot explain, and the soft full extension of the knee solve. The shin
   part of the standing-floor rule shares its thresholds with the flat-foot rule and cannot be
@@ -92,13 +94,39 @@ What can be switched where:
   - A chair and a parallel squat fold the legs the same way. Only the forward bow of the torso
     tells them apart, so leaning well forward on a seat is treated as a squat.
   - Feet below the floor always raise the body, in any pose.
+- **Foot lock tolerance** (0.5×–2.0×, default 1.0×; available while Contact-aware legs is on)
+  sets how far the body model may disagree with a planted foot before the lock lets go. 1.0× is
+  about 7 cm for one foot and 10 cm of disagreement between two planted feet; the slider scales
+  both (`leg_ik.lock_break_m` and `leg_ik.anchor_pair_break_m`, from their defaults). Lower:
+  feet release sooner and slide more. Higher: feet stay planted longer, and a wrongly planted
+  foot is held further before it releases. A bowed torso widens both radii on top of this. It is
+  a tuning preference, not a validated accuracy setting. The value is applied when the slider
+  is released and saved with the other switches.
+- **Foot planting** (0.5×–2.0×, default 1.0×; available while Contact-aware legs is on) sets how
+  readily a foot counts as planted for the foot lock: lower makes feet lift off more easily and
+  take longer to count as planted, higher makes them plant sooner and stay planted through more
+  movement. About 1.4× is how the lock behaved before 2026-11-17. Very low values can let standing
+  feet un-plant during upper-body movement, which brings leg jitter back. Since 2026-11-17 the
+  foot lock and the stance heading filter use separate contact gates, and this slider changes
+  only the foot lock's; the heading filter keeps its own, stickier gate, so a foot can count as
+  heading evidence while it is not locked. It controls the ankle pin and the flat foot. It does
+  not decide where the hips are while both feet stand: in double support the hips stay anchored
+  to both feet by the drift correction's gate even while the pin has let go, so a released foot
+  then shows small leg-model motion instead of the hips following the chest. Starting a step from
+  two feet, the lifting foot shows about half its motion until it is released. Foot lock tolerance
+  decides how far the model may
+  disagree with a planted foot before the lock lets go; Foot planting decides when a foot counts
+  as planted in the first place. Both are tuning preferences, not validated accuracy settings.
 - **Motion prediction.** Each sensor is extrapolated along its measured rotation rate to the
   moment of solving. A silent tracker means "still", never "keep turning". Sudden stops can
   overshoot briefly.
-- **Prediction lead** (0–30 ms, default 0; available while Motion prediction is on) predicts that
-  much further ahead than the solve time to hide part of the remaining output delay. Larger
-  leads overshoot more on sudden stops; 0 ms is the safest setting. The value is applied when
-  the slider is released.
+- **Prediction lead** (0–30 ms, default 0; available while Motion prediction is on) advances each
+  tracker's own rotation by this much to offset latency. Joint positions are not led: they come
+  from the body model at the current time, and SteamVR extrapolates them from the sent velocity.
+  If **Send angular velocity to SteamVR** is also on, SteamVR extrapolates rotation as well, so
+  use one or the other. Larger leads overshoot more on sudden stops; 0 ms is the safest setting.
+  The value is applied when the slider is released. (Before 2026-11-17 the lead also moved the
+  joints, which made them rougher without predicting them better.)
 - **Headset extrapolation** advances the headset and controller positions by their reported
   velocity over their age, at most 30 ms. Orientation is not extrapolated, and calibration gates
   use the raw pose. It assumes SteamVR's velocity is current.
@@ -110,6 +138,49 @@ What can be switched where:
 - **Experimental drift correction** is the older knee-hinge heading adjustment described under
   [Recovery and experimental correction](#recovery-and-experimental-correction). It is off by
   default and does nothing while the stance heading filter is on.
+
+### Optional trackers: heading and guards
+
+Foot and upper-arm trackers have no magnetometer, and the stance heading filter covers only the
+six core trackers, so three further switches (all on by default; they do nothing without an
+assigned foot or upper-arm tracker, and are greyed out then) hold their heading. All three are
+hypotheses checked on synthetic data only; none has been shown to reduce drift on a worn body,
+and none eliminates drift: the absolute heading reference remains the headset. Model, equations
+and failure modes: [optional-heading.md](research/optional-heading.md).
+
+- **Foot heading from the ankle.** The ankle is treated as a hinge about the shin's sideways
+  axis, so the foot tracker is turned slowly toward its shin's heading, leaving a few degrees for
+  toe-out. A foot that disagrees with its shin by a lot, or bends beyond the normal ankle range,
+  for half a second is *not trusted*: the inferred foot is shown until it agrees again. Needs a
+  foot tracker calibrated by movement. Limit: a foot deliberately held turned against the shin is
+  slowly drawn back.
+- **Planted foot anchors the shin.** While a foot is judged planted and its tracker is not turning,
+  any slow heading change is treated as drift and cancelled; after a short settle that foot's
+  heading steadies its shin inside the stance heading filter, and through the knee, hip and chest
+  links the rest of the body. A foot turning fast is never treated as planted. Needs *Foot heading
+  from the ankle*; anchoring the shin also needs the stance heading filter and a live headset
+  (without them only the hold and the fast-turn veto act). Limits: a slow pivot on the spot is
+  mistaken for drift and cancelled, a wrong "planted" guess freezes a moving foot's heading, and
+  the foot still drifts while it swings, so this bounds drift rather than removing it.
+- **Upper-arm heading from the hand.** With a tracked hand or controller that moved recently, the
+  elbow should sit one forearm length from the wrist; the upper arm's heading is turned slowly
+  until it does. Needs hand or controller tracking; with the hand at rest, out of reach or not
+  tracked nothing changes. An elbow that stays far from the hand is shown with lower confidence,
+  never removed, because the controller may simply not be in the hand. Limits: a controller that
+  is not in the hand, or wrong arm lengths, bias the elbow heading.
+
+When an optional tracker is assigned, the section shows one line per optional tracker: its state
+in plain words, the residual (feet: ankle disagreement in degrees; arms: elbow-to-hand
+disagreement in centimetres), the total heading the layer has turned it since calibration, and
+the badges *not trusted — using inferred foot*, *elbow disagrees with hand* and *planted —
+anchoring the shin*; with a foot and the stance filter on, also the ankle-prior update counts.
+These describe the layers' own state, not tracking accuracy.
+
+**A restarted optional tracker** no longer voids the whole calibration (a restarted chest, hip,
+thigh or calf tracker still does). A restarted foot tracker is not trusted until the ankle
+correction has re-aligned it by itself (with *Foot heading from the ankle* off it stays
+inferred until the next movement calibration); a restarted upper-arm tracker publishes no elbow
+until you calibrate by movement again. The app says which tracker restarted and what happens.
 
 The Health page shows solve rate, packet-to-solve latency, per-sensor heading corrections with
 their uncertainty, contact states and foot locks. Those numbers describe the model's internal

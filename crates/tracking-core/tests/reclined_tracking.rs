@@ -467,8 +467,18 @@ const GUARD_TOLERANCE_M: f32 = 3.0e-4;
 /// Both legs straight and level, locked while still; then the headset drifts
 /// `drift` meters along the legs at 5 cm/s (positive: toward the feet) and
 /// holds. Returns the largest knee offset from the hip-ankle line.
-fn flat_leg_drift(yaw: f32, torso_tilt: f32, hip_height: f32, slack: f32, drift: f32) -> f32 {
-    let mut core = calibrated_with(yaw, |ik| ik.knee_flex_slack_rad = slack);
+fn flat_leg_drift(
+    yaw: f32,
+    torso_tilt: f32,
+    hip_height: f32,
+    slack: f32,
+    root_gain: f32,
+    drift: f32,
+) -> f32 {
+    let mut core = calibrated_with(yaw, |ik| {
+        ik.knee_flex_slack_rad = slack;
+        ik.root_gain = root_gain;
+    });
     let heading = Quat::from_rotation_y(yaw);
     let torso = heading * Quat::from_rotation_x(torso_tilt);
     let flat = heading * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
@@ -501,8 +511,9 @@ fn flat_leg_drift(yaw: f32, torso_tilt: f32, hip_height: f32, slack: f32, drift:
         if tick < 100 {
             continue;
         }
-        let context =
-            format!("yaw {yaw} tilt {torso_tilt} slack {slack} drift {drift} tick {tick}");
+        let context = format!(
+            "yaw {yaw} tilt {torso_tilt} slack {slack} gain {root_gain} drift {drift} tick {tick}"
+        );
         assert!(frame.targets.iter().all(|target| target.valid), "{context}");
         assert_eq!(frame.estimator.leg_ik.foot_locked, [true; 2], "{context}");
         assert!(
@@ -550,25 +561,48 @@ fn headset_drift_along_locked_flat_legs_raises_the_knees_by_at_most_the_flexion_
     ] {
         for yaw in [0.0, 0.8] {
             for size in [0.001_f32, 0.005, 0.020] {
+                // With the default gain 1 the pelvis follows the planted feet
+                // through the measured legs: the drift is a torso-chain error
+                // and leaves the legs straight, guard or no guard.
+                let gain = LegIkConfig::default().root_gain;
+                assert_eq!(gain, 1.0);
+                for slack in [slack, std::f32::consts::PI] {
+                    for drift in [-size, size] {
+                        let rise = flat_leg_drift(yaw, torso_tilt, hip_height, slack, gain, drift);
+                        assert!(
+                            rise < GUARD_TOLERANCE_M,
+                            "{label}, yaw {yaw}, slack {slack}: {drift} m raised the knees {rise} m"
+                        );
+                    }
+                }
+                // A 60 % gain (the former default) leaves the legs 40 % short,
+                // which is what the flexion guard is for.
+                let gain = 0.6;
                 // Away from the feet a straight leg just stays straight.
-                let away = flat_leg_drift(yaw, torso_tilt, hip_height, slack, -size);
+                let away = flat_leg_drift(yaw, torso_tilt, hip_height, slack, gain, -size);
                 assert!(
                     away < GUARD_TOLERANCE_M,
                     "{label}, yaw {yaw}: {size} m away from the feet raised the knees {away} m"
                 );
-                let toward = flat_leg_drift(yaw, torso_tilt, hip_height, slack, size);
+                let toward = flat_leg_drift(yaw, torso_tilt, hip_height, slack, gain, size);
                 assert!(
                     toward < bound + GUARD_TOLERANCE_M,
                     "{label}, yaw {yaw}: {size} m toward the feet raised the knees {toward} m"
                 );
-                let unguarded =
-                    flat_leg_drift(yaw, torso_tilt, hip_height, std::f32::consts::PI, size);
-                eprintln!(
-                    "{label}, yaw {yaw}, {size} m toward the feet: knees rise {toward:.5} m, {unguarded:.5} m without the guard"
+                let unguarded = flat_leg_drift(
+                    yaw,
+                    torso_tilt,
+                    hip_height,
+                    std::f32::consts::PI,
+                    gain,
+                    size,
                 );
-                // The pelvis settles on root_gain = 60 % of the drift, so the
-                // legs are left 40 % short: 0.4, 2 and 8 mm. Without the guard
-                // that is a knee offset of 1.0 mm, 1.1 cm and 4.9 cm.
+                eprintln!(
+                    "{label}, yaw {yaw}, {size} m toward the feet, gain 0.6: knees rise {toward:.5} m, {unguarded:.5} m without the guard"
+                );
+                // The pelvis takes root_gain = 60 % of the drift, so the legs
+                // are left 40 % short: 0.4, 2 and 8 mm. Without the guard that
+                // is a knee offset of 1.0 mm, 1.1 cm and 4.9 cm.
                 let expected = unguarded_offset(0.4 * size);
                 assert!(
                     unguarded > 0.95 * expected,
@@ -745,8 +779,11 @@ fn chair_reclined_thirty_degrees_with_dangling_feet_keeps_pelvis_and_feet_at_mod
 /// Lying on the left side on a platform, legs straight and stacked; after
 /// settling the headset drifts `drift` meters toward the feet at 5 cm/s.
 /// Returns the largest knee offset from its hip-ankle line.
-fn side_lying_drift(yaw: f32, slack: f32, drift: f32) -> f32 {
-    let mut core = calibrated_with(yaw, |ik| ik.knee_flex_slack_rad = slack);
+fn side_lying_drift(yaw: f32, slack: f32, root_gain: f32, drift: f32) -> f32 {
+    let mut core = calibrated_with(yaw, |ik| {
+        ik.knee_flex_slack_rad = slack;
+        ik.root_gain = root_gain;
+    });
     let body = core.config().anthropometrics.clone();
     let heading = Quat::from_rotation_y(yaw);
     // Every segment rolled 90°: the body's right side faces up, its long axis
@@ -767,7 +804,7 @@ fn side_lying_drift(yaw: f32, slack: f32, drift: f32) -> f32 {
         if tick < 100 {
             continue;
         }
-        let context = format!("yaw {yaw} slack {slack} drift {drift} tick {tick}");
+        let context = format!("yaw {yaw} slack {slack} gain {root_gain} drift {drift} tick {tick}");
         assert!(frame.targets.iter().all(|target| target.valid), "{context}");
         // The lower foot is still and locked; the upper one is 30 cm above it,
         // which the contact layer does not take for a stance foot.
@@ -804,19 +841,29 @@ fn side_lying_on_a_platform_keeps_the_stacked_legs_and_the_pelvis_in_place() {
     let body = Anthropometrics::default();
     let slack = LegIkConfig::default().knee_flex_slack_rad;
     let bound = guard_knee_offset(&body, slack);
+    let gain = LegIkConfig::default().root_gain;
     for yaw in [0.0, 0.8, -1.3] {
-        let still = side_lying_drift(yaw, slack, 0.0);
+        let still = side_lying_drift(yaw, slack, gain, 0.0);
         assert!(still < GUARD_TOLERANCE_M, "yaw {yaw}: {still}");
-        let pushed = side_lying_drift(yaw, slack, 0.02);
+        // With the default gain 1 the pelvis takes the whole 2 cm (within the
+        // 5 cm single-foot limit): the lower leg stays straight either way.
+        for slack in [slack, std::f32::consts::PI] {
+            let pushed = side_lying_drift(yaw, slack, gain, 0.02);
+            assert!(
+                pushed < GUARD_TOLERANCE_M,
+                "yaw {yaw}, slack {slack}: {pushed}"
+            );
+        }
+        // With a 60 % gain the lower leg is left 8 mm short.
+        let pushed = side_lying_drift(yaw, slack, 0.6, 0.02);
         assert!(
             pushed < bound + GUARD_TOLERANCE_M,
             "yaw {yaw}: 2 cm toward the feet bent the lower knee {pushed} m"
         );
-        // Without the flexion guard the locked lower leg, left 8 mm short after
-        // root correction, bends by sqrt(0.42 m·5.75 mm) = 4.9 cm.
-        let unguarded = side_lying_drift(yaw, std::f32::consts::PI, 0.02);
+        // Without the flexion guard it bends by sqrt(0.42 m·5.75 mm) = 4.9 cm.
+        let unguarded = side_lying_drift(yaw, std::f32::consts::PI, 0.6, 0.02);
         eprintln!(
-            "side lying, yaw {yaw}: knee offset {pushed:.5} m, {unguarded:.5} m without the guard"
+            "side lying, yaw {yaw}, gain 0.6: knee offset {pushed:.5} m, {unguarded:.5} m without the guard"
         );
         assert!(unguarded > 0.04, "yaw {yaw}: {unguarded}");
     }
@@ -941,7 +988,7 @@ fn stand_sit_stand_never_drops_the_pelvis_and_recovers_the_standing_floor() {
         // A chain 1.5 cm too short: standing, the 2 cm base budget puts the
         // feet on the floor by lowering the pelvis 1.5 cm. That is the most the
         // pelvis may ever be below head-down FK (the pull fades with the thigh
-        // weight while the planted anchors, with root_gain 0.6, take over less
+        // weight while the planted anchors, with root_gain 1, take over no more
         // than what it gives up). Seated, nothing supports "the feet are on
         // the floor", so the pelvis is back at head-down height.
         let error = 0.015;
@@ -1120,10 +1167,24 @@ fn crawling_with_a_drifting_headset_keeps_the_guarded_ankles_above_the_floor() {
     let floor = body.ankle_to_sole_m - defaults.floor_margin_m;
     for yaw in [0.0, 0.8] {
         for drift in [0.05_f32, 0.15] {
-            let lowest = crawling_drift(yaw, drift, |_| {});
-            let unclamped = crawling_drift(yaw, drift, |ik| ik.floor_clamp_enabled = false);
+            // Default gain 1: the face-down bow's torso slack widens the
+            // double-support limit to cover the whole drift, the pelvis takes
+            // it and the legs are not pushed toward the floor at all.
+            for clamp in [true, false] {
+                let lowest = crawling_drift(yaw, drift, |ik| ik.floor_clamp_enabled = clamp);
+                assert!(
+                    lowest > floor - 1.0e-4,
+                    "yaw {yaw}, {drift} m, clamp {clamp}: ankle at {lowest} m, floor limit {floor}"
+                );
+            }
+            // A 60 % gain leaves the legs part of the drift to absorb.
+            let lowest = crawling_drift(yaw, drift, |ik| ik.root_gain = 0.6);
+            let unclamped = crawling_drift(yaw, drift, |ik| {
+                ik.root_gain = 0.6;
+                ik.floor_clamp_enabled = false;
+            });
             eprintln!(
-                "crawling, yaw {yaw}, headset {drift} m back: lowest ankle {lowest:.4} m, {unclamped:.4} m without the floor clamp"
+                "crawling, yaw {yaw}, headset {drift} m back, gain 0.6: lowest ankle {lowest:.4} m, {unclamped:.4} m without the floor clamp"
             );
             assert!(
                 lowest > floor - 1.0e-4,

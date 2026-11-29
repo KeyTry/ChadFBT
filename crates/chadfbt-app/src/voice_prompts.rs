@@ -46,12 +46,51 @@ pub fn tracker_restarted(gestures: bool) -> &'static str {
     }
 }
 
+/// Spoken when a tracker assigned to an optional role restarted; the rest
+/// of the calibration is kept. `realigns`: the foot heading correction is on,
+/// so a foot re-acquires its heading by itself.
+pub fn optional_tracker_restarted(role: Role, realigns: bool) -> String {
+    let (part, _, label) = part_and_side(role);
+    match part {
+        Part::Foot if realigns => {
+            format!("The {label} tracker restarted. It is re-aligning by itself.")
+        }
+        Part::Foot => {
+            format!("The {label} tracker restarted. Recalibrate by movement to restore it.")
+        }
+        _ => {
+            format!("The {label} tracker restarted. Recalibrate by movement to restore the elbow.")
+        }
+    }
+}
+
+/// The app message for [`optional_tracker_restarted`]: what happens now.
+pub fn optional_tracker_restarted_text(role: Role, realigns: bool) -> String {
+    let (part, _, label) = part_and_side(role);
+    let label = format!("{}{}", label[..1].to_uppercase(), &label[1..]);
+    match part {
+        Part::Foot if realigns => format!(
+            "{label} tracker restarted. The rest of the calibration is kept; the foot is not used as measured (the inferred foot is shown) until the ankle-hinge correction has re-aligned its heading by itself."
+        ),
+        Part::Foot => format!(
+            "{label} tracker restarted. The rest of the calibration is kept; the foot stays inferred from the shin until a movement calibration (the foot heading correction is off, so it cannot re-align by itself)."
+        ),
+        _ => format!(
+            "{label} tracker restarted. The rest of the calibration is kept; no elbow tracker is published for it until a movement calibration restores it."
+        ),
+    }
+}
+
 /// Body part as far as wording is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
     Torso,
     Thigh,
     Calf,
+    /// Optional foot tracker: evidence from the hanging foot in knee lifts.
+    Foot,
+    /// Optional upper-arm tracker: evidence from forward arm raises.
+    Arm,
 }
 
 /// One row: what to say while moving (`{side}` becomes left/right), and what
@@ -61,6 +100,8 @@ pub struct BlockerPhrase {
     pub torso: &'static str,
     pub thigh: &'static str,
     pub calf: &'static str,
+    pub foot: &'static str,
+    pub arm: &'static str,
     pub need: &'static str,
 }
 
@@ -72,6 +113,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep facing the same way.",
         thigh: "Keep facing the same way.",
         calf: "Keep facing the same way.",
+        foot: "Keep facing the same way.",
+        arm: "Keep facing the same way.",
         need: "you to keep facing the same way",
     },
     BlockerPhrase {
@@ -79,6 +122,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep the headset on and face forward.",
         thigh: "Keep the headset on and face forward.",
         calf: "Keep the headset on and face forward.",
+        foot: "Keep the headset on and face forward.",
+        arm: "Keep the headset on and face forward.",
         need: "a usable headset direction",
     },
     BlockerPhrase {
@@ -86,6 +131,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "The {part} tracker is not sending data.",
         thigh: "The {side} thigh tracker is not sending data.",
         calf: "The {side} calf tracker is not sending data.",
+        foot: "The {side} foot tracker is not sending data.",
+        arm: "The {side} upper arm tracker is not sending data.",
         need: "a working tracker",
     },
     BlockerPhrase {
@@ -93,6 +140,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "The {part} tracker stopped sending data.",
         thigh: "The {side} thigh tracker stopped sending data.",
         calf: "The {side} calf tracker stopped sending data.",
+        foot: "The {side} foot tracker stopped sending data.",
+        arm: "The {side} upper arm tracker stopped sending data.",
         need: "a working tracker",
     },
     BlockerPhrase {
@@ -100,6 +149,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Bow a little deeper.",
         thigh: "Lift your {side} knee higher.",
         calf: "Bend your {side} knee more.",
+        foot: "Lift your {side} knee and let the foot hang.",
+        arm: "Stand upright and raise both arms forward.",
         need: "more movement",
     },
     BlockerPhrase {
@@ -107,6 +158,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Bow straight forward, not sideways.",
         thigh: "Lift your {side} knee straight forward.",
         calf: "Bend your {side} knee straight forward.",
+        foot: "Let your {side} foot hang straight down.",
+        arm: "Raise your {side} arm straight forward.",
         need: "a straighter forward movement",
     },
     BlockerPhrase {
@@ -114,6 +167,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Bow forward only, don't lean back.",
         thigh: "Lift your {side} knee forward, don't swing it back.",
         calf: "Lift your {side} knee, don't swing the leg.",
+        foot: "Point your {side} toes down, not up.",
+        arm: "Raise your {side} arm forward, not back.",
         need: "movement in one direction only",
     },
     BlockerPhrase {
@@ -121,6 +176,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep the bow straight, not sideways.",
         thigh: "Keep your {side} leg moving straight forward.",
         calf: "Keep your {side} leg moving straight forward.",
+        foot: "Keep your {side} foot pointing straight ahead.",
+        arm: "Keep your {side} arm moving straight forward.",
         need: "less sideways movement",
     },
     BlockerPhrase {
@@ -128,6 +185,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Repeat the same bow steadily.",
         thigh: "Repeat the same knee lift steadily.",
         calf: "Repeat the same knee lift steadily.",
+        foot: "Repeat the same knee lift steadily.",
+        arm: "Raise both arms forward the same way again.",
         need: "steadier repetitions",
     },
     BlockerPhrase {
@@ -135,6 +194,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep going.",
         thigh: "Don't push your {side} knee backward.",
         calf: "Don't push your {side} knee backward.",
+        foot: "Keep going.",
+        arm: "Keep going.",
         need: "less backward knee bend",
     },
     BlockerPhrase {
@@ -142,6 +203,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep going.",
         thigh: "Point your {side} knee forward.",
         calf: "Point your {side} knee forward.",
+        foot: "Keep going.",
+        arm: "Keep going.",
         need: "the knee pointing forward",
     },
     BlockerPhrase {
@@ -149,6 +212,8 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep going.",
         thigh: "Lift your {side} knee.",
         calf: "Lift your {side} knee.",
+        foot: "Keep going.",
+        arm: "Keep going.",
         need: "a knee lift",
     },
     BlockerPhrase {
@@ -156,7 +221,18 @@ pub const BLOCKER_PHRASES: &[BlockerPhrase] = &[
         torso: "Keep going.",
         thigh: "Keep going.",
         calf: "Keep going.",
+        foot: "Keep going.",
+        arm: "Keep going.",
         need: "a little more movement",
+    },
+    BlockerPhrase {
+        gate: MotionGate::SuspectedSwap,
+        torso: "Left and right trackers look swapped.",
+        thigh: "Your thigh trackers look swapped.",
+        calf: "Your calf trackers look swapped.",
+        foot: "Your foot trackers look swapped.",
+        arm: "Your upper arm trackers look swapped.",
+        need: "left and right trackers on the matching side",
     },
 ];
 
@@ -172,10 +248,10 @@ fn part_and_side(role: Role) -> (Part, &'static str, &'static str) {
         Role::RightThigh => (Part::Thigh, "right", "right thigh"),
         Role::LeftCalf => (Part::Calf, "left", "left calf"),
         Role::RightCalf => (Part::Calf, "right", "right calf"),
-        Role::LeftFoot => (Part::Calf, "left", "left foot"),
-        Role::RightFoot => (Part::Calf, "right", "right foot"),
-        Role::LeftUpperArm => (Part::Torso, "left", "left upper arm"),
-        Role::RightUpperArm => (Part::Torso, "right", "right upper arm"),
+        Role::LeftFoot => (Part::Foot, "left", "left foot"),
+        Role::RightFoot => (Part::Foot, "right", "right foot"),
+        Role::LeftUpperArm => (Part::Arm, "left", "left upper arm"),
+        Role::RightUpperArm => (Part::Arm, "right", "right upper arm"),
     }
 }
 
@@ -187,17 +263,118 @@ pub fn blocker_instruction(gate: MotionGate, role: Role) -> Option<String> {
         Part::Torso => row.torso,
         Part::Thigh => row.thigh,
         Part::Calf => row.calf,
+        Part::Foot => row.foot,
+        Part::Arm => row.arm,
     };
     Some(template.replace("{side}", side).replace("{part}", label))
 }
 
+/// Spoken when the movement phase begins: the core movements, plus the
+/// optional foot and arm movements only for registered optional trackers.
+pub fn calibration_move(feet: bool, arms: bool) -> String {
+    let mut text = CALIBRATION_MOVE.to_owned();
+    if feet {
+        text.push_str(" Let each foot hang, toes down.");
+    }
+    if arms {
+        text.push_str(" Then, upright, raise both arms forward twice.");
+    }
+    text
+}
+
+/// Which optional (foot, upper-arm) trackers a movement calibration covered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionalResult {
+    /// Solved by this calibration.
+    Calibrated,
+    /// Not re-solved, but its earlier calibration from this session is kept.
+    KeptEarlier,
+    /// Not calibrated: foot stays inferred from the shin, no elbow tracker.
+    NotCalibrated,
+}
+
+/// Spoken after a committed movement calibration. With six trackers (no
+/// optional outcomes) this is exactly [`CALIBRATION_COMPLETE`].
+pub fn motion_complete(optional: &[(Role, OptionalResult)]) -> String {
+    let missing: Vec<&str> = optional
+        .iter()
+        .filter(|(_, result)| *result == OptionalResult::NotCalibrated)
+        .map(|(role, _)| part_and_side(*role).2)
+        .collect();
+    match missing.as_slice() {
+        [] => CALIBRATION_COMPLETE.to_owned(),
+        [one] => format!("{CALIBRATION_COMPLETE} The {one} was not calibrated."),
+        many => format!("{CALIBRATION_COMPLETE} Not calibrated: {}.", join_and(many)),
+    }
+}
+
+fn join_and(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The segment's current blocker in plain words (progress rows and result
+/// messages), e.g. "tilt further: lift the knee higher".
+pub fn segment_hint(segment: &MotionSegmentStatus) -> String {
+    if segment.ready {
+        return "ready".into();
+    }
+    let Some(blocker) = segment.blockers.first() else {
+        return "keep moving".into();
+    };
+    let (part, _, _) = part_and_side(segment.role);
+    match blocker.gate {
+        MotionGate::NotStarted => "waiting to start".into(),
+        MotionGate::NoData => "no data from this tracker".into(),
+        MotionGate::Stale => "tracker data stopped".into(),
+        MotionGate::Excitation => match segment.role {
+            Role::Chest => "tilt further: bow deeper".into(),
+            Role::Hip => "tilt further: push the hips back".into(),
+            Role::LeftThigh | Role::RightThigh => "tilt further: lift the knee higher".into(),
+            Role::LeftFoot | Role::RightFoot => {
+                "tilt further: in a knee lift let the foot hang, toes down".into()
+            }
+            Role::LeftUpperArm | Role::RightUpperArm => {
+                "tilt further: stand upright, raise both arms forward".into()
+            }
+            Role::LeftCalf | Role::RightCalf => "tilt further: bend the knee forward".into(),
+        },
+        MotionGate::Planarity => "keep it in one plane".into(),
+        MotionGate::OneSidedness => match part {
+            Part::Foot => "toes down only, not up".into(),
+            Part::Arm => "raise forward only, not back".into(),
+            _ => "bend one way only, no swinging".into(),
+        },
+        MotionGate::Repeatability if segment.repeatability_degrees.is_none() => {
+            "wait: checking consistency".into()
+        }
+        MotionGate::Repeatability => "repeat the same movement".into(),
+        MotionGate::ModelResidual => "forward and back only, not sideways".into(),
+        MotionGate::Stability => "keep going: still settling".into(),
+        MotionGate::KneeHyperextension => "knee bends backward: check assignment".into(),
+        MotionGate::KneeAxis => "thigh and calf disagree: face one way".into(),
+        MotionGate::KneeUnchecked => "wait: checking the knee".into(),
+        MotionGate::BodyTurn => "you turned: face one way".into(),
+        MotionGate::Reference => "no forward reference".into(),
+        MotionGate::SuspectedSwap => match part {
+            Part::Foot => "moves with the other leg: swap the foot trackers".into(),
+            Part::Arm => "moves with the other arm: swap the arm trackers".into(),
+            _ => "moves with the other side: check left and right".into(),
+        },
+    }
+}
+
 /// Gates in the order they are worth mentioning: whole-calibration problems,
 /// then dead trackers, then what the user should do more of.
-const PRIORITY: [MotionGate; 13] = [
+const PRIORITY: [MotionGate; 14] = [
     MotionGate::BodyTurn,
     MotionGate::Reference,
     MotionGate::NoData,
     MotionGate::Stale,
+    MotionGate::SuspectedSwap,
     MotionGate::Excitation,
     MotionGate::KneeUnchecked,
     MotionGate::Planarity,
@@ -212,6 +389,8 @@ const PRIORITY: [MotionGate; 13] = [
 /// The single most useful (gate, role) to mention: calibration-wide blockers
 /// first, then each blocking segment's first blocker by gate priority and body
 /// order (torso before thighs before calves, matching the instructed order).
+/// Optional (foot, upper-arm) segments are mentioned only once the six core
+/// segments have nothing left to say.
 fn main_blocker(status: &MotionCalibrationStatus) -> Option<(MotionGate, Option<Role>)> {
     let global = status
         .blockers
@@ -222,19 +401,23 @@ fn main_blocker(status: &MotionCalibrationStatus) -> Option<(MotionGate, Option<
     if global.is_some() {
         return global;
     }
-    let segments: Vec<&MotionSegmentStatus> = status.segments.iter().filter(|s| !s.ready).collect();
-    PRIORITY.iter().find_map(|gate| {
-        segments
-            .iter()
-            .find(|s| s.blockers.first().is_some_and(|b| b.gate == *gate))
-            .map(|s| (*gate, Some(s.role)))
-    })
+    let first = |segments: &[MotionSegmentStatus]| {
+        let blocking: Vec<&MotionSegmentStatus> = segments.iter().filter(|s| !s.ready).collect();
+        PRIORITY.iter().find_map(|gate| {
+            blocking
+                .iter()
+                .find(|s| s.blockers.first().is_some_and(|b| b.gate == *gate))
+                .map(|s| (*gate, Some(s.role)))
+        })
+    };
+    first(&status.segments).or_else(|| first(&status.optional_segments))
 }
 
 /// What to say while the movement phase is still incomplete, or `None` when
-/// nothing useful can be said (ready, or no recognised blocker).
+/// nothing useful can be said (ready including every registered optional
+/// segment, or no recognised blocker).
 pub fn motion_guidance(status: &MotionCalibrationStatus) -> Option<String> {
-    if status.ready {
+    if status.ready && status.optional_ready() {
         return None;
     }
     match main_blocker(status)? {
@@ -255,6 +438,8 @@ fn missing_clause(status: &MotionCalibrationStatus) -> Option<String> {
         (MotionGate::Excitation, Part::Torso) => "more forward bend",
         (MotionGate::Excitation, Part::Thigh) => "a higher knee lift",
         (MotionGate::Excitation, Part::Calf) => "more knee bend",
+        (MotionGate::Excitation, Part::Foot) => "the foot hanging toes down in a knee lift",
+        (MotionGate::Excitation, Part::Arm) => "both arms raised forward while upright",
         _ => row.need,
     };
     Some(format!("{label} needs {need}"))
@@ -392,7 +577,7 @@ mod tests {
     #[test]
     fn every_gate_except_not_started_has_a_phrase_for_every_role() {
         for gate in PRIORITY {
-            for role in Role::CORE {
+            for role in Role::ALL {
                 let text = blocker_instruction(gate, role).unwrap();
                 assert!(!text.contains('{'), "{text}");
                 assert!(text.ends_with('.'), "{text}");
@@ -467,6 +652,166 @@ mod tests {
         assert_eq!(
             motion_timeout(None, true),
             "Calibration did not finish. Triple tap to try again."
+        );
+    }
+
+    #[test]
+    fn optional_segments_get_their_own_words_and_only_after_the_core() {
+        // Feet are not calves and upper arms are not the torso.
+        assert_eq!(
+            blocker_instruction(MotionGate::Excitation, Role::LeftFoot).as_deref(),
+            Some("Lift your left knee and let the foot hang.")
+        );
+        assert_eq!(
+            blocker_instruction(MotionGate::Excitation, Role::RightUpperArm).as_deref(),
+            Some("Stand upright and raise both arms forward.")
+        );
+        assert_eq!(
+            blocker_instruction(MotionGate::Stale, Role::LeftUpperArm).as_deref(),
+            Some("The left upper arm tracker stopped sending data.")
+        );
+        let core_ready: Vec<_> = Role::CORE.iter().map(|r| segment(*r, &[])).collect();
+        // A core blocker is mentioned before any optional one.
+        let mut s = status(
+            vec![
+                segment(Role::Chest, &[]),
+                segment(Role::LeftCalf, &[MotionGate::Stability]),
+            ],
+            &[],
+        );
+        s.optional_segments = vec![segment(Role::LeftFoot, &[MotionGate::Excitation])];
+        assert_eq!(motion_guidance(&s).as_deref(), Some("Keep going."));
+        // Core ready, a foot still missing: guidance and the timeout clause name it.
+        let mut s = status(core_ready.clone(), &[]);
+        assert!(s.ready);
+        s.optional_segments = vec![
+            segment(Role::RightUpperArm, &[]),
+            segment(Role::RightFoot, &[MotionGate::Excitation]),
+        ];
+        assert_eq!(
+            motion_guidance(&s).as_deref(),
+            Some("Lift your right knee and let the foot hang.")
+        );
+        assert_eq!(
+            motion_timeout(Some(&s), false),
+            "Calibration did not finish: right foot needs the foot hanging toes down in a knee lift."
+        );
+        s.optional_segments[1] = segment(Role::RightFoot, &[]);
+        assert_eq!(motion_guidance(&s), None);
+        // Six trackers: nothing optional to say.
+        let s = status(core_ready, &[]);
+        assert!(s.optional_segments.is_empty());
+        assert_eq!(motion_guidance(&s), None);
+    }
+
+    #[test]
+    fn move_and_complete_prompts_mention_optional_trackers_only_when_registered() {
+        assert_eq!(calibration_move(false, false), CALIBRATION_MOVE);
+        let both = calibration_move(true, true);
+        assert!(both.starts_with(CALIBRATION_MOVE));
+        assert!(both.contains("toes down") && both.contains("raise both arms forward twice"));
+        assert!(!calibration_move(true, false).contains("arms"));
+        assert!(!calibration_move(false, true).contains("foot"));
+
+        assert_eq!(motion_complete(&[]), CALIBRATION_COMPLETE);
+        assert_eq!(
+            motion_complete(&[
+                (Role::LeftFoot, OptionalResult::Calibrated),
+                (Role::RightFoot, OptionalResult::KeptEarlier),
+            ]),
+            CALIBRATION_COMPLETE
+        );
+        assert_eq!(
+            motion_complete(&[
+                (Role::LeftFoot, OptionalResult::NotCalibrated),
+                (Role::RightFoot, OptionalResult::Calibrated),
+            ]),
+            "Calibration complete. The left foot was not calibrated."
+        );
+        assert_eq!(
+            motion_complete(&[
+                (Role::LeftFoot, OptionalResult::NotCalibrated),
+                (Role::LeftUpperArm, OptionalResult::NotCalibrated),
+                (Role::RightUpperArm, OptionalResult::NotCalibrated),
+            ]),
+            "Calibration complete. Not calibrated: left foot, left upper arm and right upper arm."
+        );
+    }
+
+    #[test]
+    fn segment_hints_use_plain_words_for_every_role() {
+        assert_eq!(
+            segment_hint(&segment(Role::LeftFoot, &[MotionGate::Excitation])),
+            "tilt further: in a knee lift let the foot hang, toes down"
+        );
+        assert_eq!(
+            segment_hint(&segment(Role::RightUpperArm, &[MotionGate::OneSidedness])),
+            "raise forward only, not back"
+        );
+        assert_eq!(
+            segment_hint(&segment(Role::RightCalf, &[MotionGate::Excitation])),
+            "tilt further: bend the knee forward"
+        );
+        assert_eq!(segment_hint(&segment(Role::Hip, &[])), "ready");
+        assert_eq!(
+            segment_hint(&segment(Role::LeftFoot, &[MotionGate::SuspectedSwap])),
+            "moves with the other leg: swap the foot trackers"
+        );
+    }
+
+    #[test]
+    fn optional_restart_prompts_say_which_tracker_and_what_happens() {
+        assert_eq!(
+            optional_tracker_restarted(Role::LeftFoot, true),
+            "The left foot tracker restarted. It is re-aligning by itself."
+        );
+        assert_eq!(
+            optional_tracker_restarted(Role::RightUpperArm, true),
+            "The right upper arm tracker restarted. Recalibrate by movement to restore the elbow."
+        );
+        assert!(
+            optional_tracker_restarted(Role::RightFoot, false).contains("Recalibrate by movement")
+        );
+        for role in [
+            Role::LeftFoot,
+            Role::RightFoot,
+            Role::LeftUpperArm,
+            Role::RightUpperArm,
+        ] {
+            for realigns in [false, true] {
+                // About four seconds of speech at most.
+                assert!(
+                    optional_tracker_restarted(role, realigns)
+                        .split_whitespace()
+                        .count()
+                        <= 14
+                );
+                assert!(
+                    optional_tracker_restarted_text(role, realigns).contains("calibration is kept")
+                );
+            }
+        }
+        assert!(
+            optional_tracker_restarted_text(Role::LeftUpperArm, true)
+                .starts_with("Left upper arm tracker restarted.")
+        );
+    }
+
+    #[test]
+    fn a_suspected_foot_swap_is_named_after_the_core_and_before_movement_advice() {
+        let core_ready: Vec<_> = Role::CORE.iter().map(|r| segment(*r, &[])).collect();
+        let mut s = status(core_ready, &[]);
+        s.optional_segments = vec![
+            segment(Role::LeftUpperArm, &[MotionGate::Excitation]),
+            segment(Role::RightFoot, &[MotionGate::SuspectedSwap]),
+        ];
+        assert_eq!(
+            motion_guidance(&s).as_deref(),
+            Some("Your foot trackers look swapped.")
+        );
+        assert_eq!(
+            motion_timeout(Some(&s), false),
+            "Calibration did not finish: right foot needs left and right trackers on the matching side."
         );
     }
 

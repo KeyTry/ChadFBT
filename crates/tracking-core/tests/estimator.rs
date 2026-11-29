@@ -321,16 +321,24 @@ fn prediction_tracks_a_constant_rate_rotation_to_the_solve_time() {
     );
     assert!(Vec3::from_array(target(&a, TargetRole::Waist).angular_velocity).length() < 1e-3);
     assert!(all_finite(&a));
-    // A lead extrapolates beyond the solve time.
+    // A lead extrapolates the chest target's own orientation beyond the solve
+    // time; the chain (segments, positions) stays at the solve time.
     let mut led = aligned_with(with_prediction(0.02), false);
     run_rotation(&mut led);
     let c = led.solve(now, &upright(now, 1.65));
     let lead_error = angle(
-        Quat::from_array(segment(&c, Role::Chest).orientation_xyzw),
+        Quat::from_array(target(&c, TargetRole::Chest).orientation_xyzw),
         chest_truth(now + 0.02),
     )
     .to_degrees();
     assert!(lead_error < 0.3, "lead error {lead_error}°");
+    assert_eq!(
+        segment(&c, Role::Chest).orientation_xyzw,
+        segment(&a, Role::Chest).orientation_xyzw
+    );
+    for (led, unled) in c.targets.iter().zip(&a.targets) {
+        assert_eq!(led.position, unled.position, "{:?}", led.role);
+    }
 }
 
 #[test]

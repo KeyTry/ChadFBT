@@ -359,3 +359,102 @@ fn config_round_trips_through_serde_with_defaults() {
     let back: ContactConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(back, ContactConfig::default());
 }
+
+#[test]
+fn the_foot_lock_gate_is_valid_and_stricter_than_the_stance_gate_on_every_scaled_field() {
+    let (lock, stance) = (ContactConfig::foot_lock(), ContactConfig::default());
+    let mut config = tracking_core::TrackingConfig::default();
+    config.estimator.lock_contact = lock;
+    config.validate().unwrap();
+    for (name, l, s) in [
+        ("enter speed", lock.enter_speed_mps, stance.enter_speed_mps),
+        ("enter height", lock.enter_height_m, stance.enter_height_m),
+        (
+            "enter yaw rate",
+            lock.enter_yaw_rate_dps,
+            stance.enter_yaw_rate_dps,
+        ),
+        ("exit speed", lock.exit_speed_mps, stance.exit_speed_mps),
+        ("exit height", lock.exit_height_m, stance.exit_height_m),
+        (
+            "exit yaw rate",
+            lock.exit_yaw_rate_dps,
+            stance.exit_yaw_rate_dps,
+        ),
+        (
+            "exit vertical speed",
+            lock.exit_vertical_speed_mps,
+            stance.exit_vertical_speed_mps,
+        ),
+        (
+            "planted yaw budget",
+            lock.max_planted_yaw_degrees,
+            stance.max_planted_yaw_degrees,
+        ),
+    ] {
+        assert!(l < s, "{name}: {l} vs {s}");
+    }
+    assert!(lock.settle_secs > stance.settle_secs);
+    // Everything else is the stance gate's.
+    assert_eq!(
+        ContactConfig {
+            enter_speed_mps: stance.enter_speed_mps,
+            enter_height_m: stance.enter_height_m,
+            enter_yaw_rate_dps: stance.enter_yaw_rate_dps,
+            settle_secs: stance.settle_secs,
+            exit_speed_mps: stance.exit_speed_mps,
+            exit_height_m: stance.exit_height_m,
+            exit_yaw_rate_dps: stance.exit_yaw_rate_dps,
+            exit_vertical_speed_mps: stance.exit_vertical_speed_mps,
+            max_planted_yaw_degrees: stance.max_planted_yaw_degrees,
+            ..lock
+        },
+        stance
+    );
+    // Stickiness 1 is the identity; the ends of the app's range stay valid.
+    assert_eq!(lock.with_stickiness(1.0), lock);
+    for k in [0.5_f32, 2.0] {
+        config.estimator.lock_contact = lock.with_stickiness(k);
+        config.validate().unwrap();
+    }
+}
+
+/// Left foot: decelerates from 0.4 m/s to rest over 0.5 s, rests 0.5 s, then
+/// lifts with a slowly growing vertical speed. Returns when it planted and when
+/// it was released, measured from the start.
+fn decelerate_rest_lift(config: ContactConfig) -> (f64, f64) {
+    let mut rig = Rig::with(config);
+    let (mut planted, mut released) = (None, None);
+    for frame in 0..250 {
+        let t = frame as f64 * DT;
+        let velocity = if t < 0.5 {
+            Vec3::new(0.4 * (1.0 - t / 0.5) as f32, 0.0, 0.0)
+        } else if t < 1.0 {
+            Vec3::ZERO
+        } else {
+            Vec3::new(0.0, 0.3 * ((t - 1.0) / 1.0).min(1.0) as f32, 0.0)
+        };
+        let contact = rig.step(velocity, 0.0)[0];
+        if contact.planted() {
+            planted.get_or_insert(t);
+        } else if planted.is_some() {
+            released.get_or_insert(t);
+        }
+    }
+    (
+        planted.expect("never planted"),
+        released.expect("never released"),
+    )
+}
+
+#[test]
+fn lower_stickiness_plants_later_and_releases_earlier() {
+    let lock = ContactConfig::foot_lock();
+    let times = [0.5_f32, 1.0, 2.0].map(|k| decelerate_rest_lift(lock.with_stickiness(k)));
+    println!("stickiness 0.5 / 1 / 2: (planted, released) {times:?} s");
+    for pair in times.windows(2) {
+        let ((plant_low, release_low), (plant_high, release_high)) = (pair[0], pair[1]);
+        assert!(plant_low > plant_high, "{times:?}");
+        assert!(release_low < release_high, "{times:?}");
+    }
+}

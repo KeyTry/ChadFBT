@@ -73,6 +73,27 @@ impl Default for KneePriorConfig {
     }
 }
 
+/// Hinge prior between a calf and a foot IMU that is planted and not turning
+/// (see `optional_heading`): the foot's heading is the reference, with no state
+/// of its own in this filter.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnklePriorConfig {
+    pub deadband_degrees: f32,
+    pub sigma_degrees: f32,
+    pub rate_hz: f32,
+}
+
+impl Default for AnklePriorConfig {
+    fn default() -> Self {
+        Self {
+            deadband_degrees: 5.0,
+            sigma_degrees: 4.0,
+            rate_hz: 10.0,
+        }
+    }
+}
+
 /// Prior between segments that must all be near upright (pelvis vs thighs, chest vs pelvis).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,6 +211,16 @@ pub struct StanceHeadingConfig {
     pub knee_prior: KneePriorConfig,
     pub pelvis_prior: UprightPriorConfig,
     pub chest_prior: UprightPriorConfig,
+    /// Uses the foot anchors supplied through
+    /// [`StanceHeadingFilter::set_foot_anchor`]; without them it does nothing.
+    #[serde(default = "enabled")]
+    pub enable_ankle_prior: bool,
+    #[serde(default)]
+    pub ankle_prior: AnklePriorConfig,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Default for StanceHeadingConfig {
@@ -234,6 +265,8 @@ impl Default for StanceHeadingConfig {
             starvation_secs: 1.0,
             starvation_head_speed_mps: 0.3,
             starvation_inflation_degrees: 3.0,
+            enable_ankle_prior: true,
+            ankle_prior: AnklePriorConfig::default(),
             knee_prior: KneePriorConfig::default(),
             pelvis_prior: UprightPriorConfig::default(),
             chest_prior: UprightPriorConfig {
@@ -325,6 +358,9 @@ pub struct PriorDiagnostics {
     pub knee: [PriorDiagnostic; 2],
     pub pelvis: PriorDiagnostic,
     pub chest: PriorDiagnostic,
+    /// Ankle hinge prior per leg (`[left, right]`): calf against an anchored foot IMU.
+    #[serde(default)]
+    pub ankle: [PriorDiagnostic; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -452,7 +488,9 @@ pub struct StanceHeadingFilter {
     angular_speed: [f32; N],
     flex: [FlexHistory; 2],
     /// Last application time of knee L, knee R, pelvis, chest priors.
-    prior_last_at: [Option<f64>; 4],
+    prior_last_at: [Option<f64>; 6],
+    /// Lateral heading of an anchored foot IMU per foot, for the next step only.
+    foot_anchor: [Option<f32>; 2],
     /// Smoothed horizontal headset speed (m/s) from successive positions.
     head_speed: f32,
     /// Start of the current unplanted, translating period per foot.
@@ -472,7 +510,8 @@ impl StanceHeadingFilter {
             previous_raw: [None; N],
             angular_speed: [0.0; N],
             flex: [FlexHistory::EMPTY; 2],
-            prior_last_at: [None; 4],
+            prior_last_at: [None; 6],
+            foot_anchor: [None; 2],
             head_speed: 0.0,
             starved_since: [None; 2],
             diagnostics: StanceHeadingOutput::default(),
@@ -496,7 +535,8 @@ impl StanceHeadingFilter {
         self.previous_raw = [None; N];
         self.angular_speed = [0.0; N];
         self.flex = [FlexHistory::EMPTY; 2];
-        self.prior_last_at = [None; 4];
+        self.prior_last_at = [None; 6];
+        self.foot_anchor = [None; 2];
         self.head_speed = 0.0;
         self.starved_since = [None; 2];
         self.diagnostics = StanceHeadingOutput::default();
@@ -593,6 +633,14 @@ impl StanceHeadingFilter {
     }
 
     /// Accumulated corrections per segment, radians.
+    /// Supplies, for the next [`Self::step`] only, the lateral heading
+    /// ([`crate::chain::lateral_heading`]) of each foot IMU that is planted and
+    /// not turning. Such a foot is a heading reference for its calf through the
+    /// ankle hinge. `None` (the default before every step) means no anchor.
+    pub fn set_foot_anchor(&mut self, headings: [Option<f32>; 2]) {
+        self.foot_anchor = headings.map(|heading| heading.filter(|h| h.is_finite()));
+    }
+
     pub fn corrections(&self) -> [f32; 6] {
         self.corrections.map(|c| c as f32)
     }
@@ -614,12 +662,15 @@ impl StanceHeadingFilter {
 
     pub fn step(&mut self, input: &StanceHeadingInput) -> StanceHeadingOutput {
         let mut out = self.diagnostics;
+        // Consumed by this step whatever it does: an anchor never outlives it.
+        let foot_anchors = std::mem::take(&mut self.foot_anchor);
         out.release_requests = [false; 2];
         out.status = StanceHeadingStatus::Idle;
         for prior in out
             .priors
             .knee
             .iter_mut()
+            .chain(out.priors.ankle.iter_mut())
             .chain([&mut out.priors.pelvis, &mut out.priors.chest])
         {
             prior.active = false;
@@ -810,7 +861,14 @@ impl StanceHeadingFilter {
             }
         }
 
-        if self.apply_priors(at, &rotations, &segment_ok, &c_input, &mut out) {
+        if self.apply_priors(
+            at,
+            &rotations,
+            &segment_ok,
+            &c_input,
+            &foot_anchors,
+            &mut out,
+        ) {
             accepted = true;
         }
 
@@ -1108,6 +1166,7 @@ impl StanceHeadingFilter {
         rotations: &[Quat; N],
         segment_ok: &[bool; N],
         c_input: &[f64; N],
+        anchors: &[Option<f32>; 2],
         out: &mut StanceHeadingOutput,
     ) -> bool {
         let headings: [Option<f32>; N] = std::array::from_fn(|i| {
@@ -1154,6 +1213,30 @@ impl StanceHeadingFilter {
                 rate_hz: knee.rate_hz,
             };
             if self.prior_update(at, residual, h, spec, &mut out.priors.knee[foot]) {
+                accepted = true;
+            }
+        }
+
+        let ankle = self.config.ankle_prior;
+        for foot in 0..2 {
+            let calf = CALF[foot];
+            if !self.config.enable_ankle_prior || !segment_ok[calf] {
+                continue;
+            }
+            let (Some(psi_calf), Some(psi_foot)) = (headings[calf], anchors[foot]) else {
+                continue;
+            };
+            // The foot is outside the state: only the calf's column is nonzero.
+            let residual = f64::from(wrap(psi_calf - psi_foot)) + applied(calf, self);
+            let mut h = [0.0; N];
+            h[calf] = 1.0;
+            let spec = PriorSpec {
+                slot: 4 + foot,
+                deadband_degrees: ankle.deadband_degrees,
+                sigma_degrees: ankle.sigma_degrees,
+                rate_hz: ankle.rate_hz,
+            };
+            if self.prior_update(at, residual, h, spec, &mut out.priors.ankle[foot]) {
                 accepted = true;
             }
         }

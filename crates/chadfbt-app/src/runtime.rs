@@ -137,6 +137,13 @@ pub(crate) enum Record {
     UndoRecovery {
         at: f64,
     },
+    /// A tracker assigned only to an optional role restarted; replayed
+    /// through `TrackingCore::optional_sensor_restarted`. Older recordings
+    /// never contain it (they cleared the calibration instead).
+    OptionalRestart {
+        at: f64,
+        id: String,
+    },
     Clear {
         at: f64,
     },
@@ -255,6 +262,24 @@ fn config_with_estimator(
     {
         return Err("Prediction lead must be between 0 and 30 ms.".into());
     }
+    let tolerance = settings.foot_lock_tolerance;
+    let range = EstimatorSettings::FOOT_LOCK_TOLERANCE_RANGE;
+    if !tolerance.is_finite() || !range.contains(&tolerance) {
+        return Err(format!(
+            "Foot lock tolerance must be between {:.1}× and {:.1}×.",
+            range.start(),
+            range.end()
+        ));
+    }
+    let stickiness = settings.foot_plant_stickiness;
+    let range = EstimatorSettings::FOOT_PLANT_STICKINESS_RANGE;
+    if !stickiness.is_finite() || !range.contains(&stickiness) {
+        return Err(format!(
+            "Foot planting must be between {:.1}× and {:.1}×.",
+            range.start(),
+            range.end()
+        ));
+    }
     let mut next = config.clone();
     let estimator = &mut next.estimator;
     estimator.enable_prediction = settings.prediction;
@@ -263,6 +288,16 @@ fn config_with_estimator(
     estimator.enable_auto_rebase = settings.auto_rebase;
     estimator.enable_stance_heading = settings.stance_heading;
     estimator.enable_leg_ik = settings.leg_ik;
+    estimator.optional_heading.enable_foot = settings.foot_heading;
+    estimator.optional_heading.enable_foot_anchor = settings.foot_anchor;
+    estimator.optional_heading.enable_arm = settings.arm_heading;
+    // Absolute, from the defaults: applying the settings again never compounds.
+    let defaults = tracking_core::leg_ik::LegIkConfig::default();
+    estimator.leg_ik.lock_break_m = defaults.lock_break_m * tolerance;
+    estimator.leg_ik.anchor_pair_break_m = defaults.anchor_pair_break_m * tolerance;
+    // The foot lock's contact gate only; the stance filter keeps its own.
+    estimator.lock_contact =
+        tracking_core::contact::ContactConfig::foot_lock().with_stickiness(stickiness);
     next.validate().map_err(|error| error.to_string())?;
     Ok(next)
 }
@@ -495,16 +530,91 @@ fn motion_blocker_summary(
     status: &tracking_core::motion_calibration::MotionCalibrationStatus,
 ) -> String {
     let mut parts: Vec<String> = status.blockers.iter().map(|b| b.message.clone()).collect();
-    for segment in status.segments.iter().filter(|s| !s.ready) {
+    let blocking = status
+        .segments
+        .iter()
+        .map(|segment| (segment, ""))
+        .chain(
+            status
+                .optional_segments
+                .iter()
+                .map(|segment| (segment, " (optional)")),
+        )
+        .filter(|(segment, _)| !segment.ready);
+    for (segment, optional) in blocking {
         let label = core_role_label(segment.role);
         let text = segment.blockers.first().map_or("not ready yet", |b| {
             b.message
                 .strip_prefix(&format!("{:?}: ", segment.role))
                 .unwrap_or(&b.message)
         });
-        parts.push(format!("{label}: {text}"));
+        parts.push(format!("{label}{optional}: {text}"));
     }
     parts.join("; ")
+}
+
+/// Outcome of each registered optional segment of a committed movement
+/// calibration: solved now (ready at the finish), not re-solved but still
+/// confirmed from earlier in the session, or not calibrated with its first
+/// blocker in plain words.
+fn motion_optional_outcomes(
+    status: &tracking_core::motion_calibration::MotionCalibrationStatus,
+    confirmed_after: &[Role],
+) -> Vec<(Role, voice_prompts::OptionalResult, String)> {
+    use voice_prompts::OptionalResult;
+    status
+        .optional_segments
+        .iter()
+        .map(|segment| {
+            let result = if segment.ready {
+                OptionalResult::Calibrated
+            } else if confirmed_after.contains(&segment.role) {
+                OptionalResult::KeptEarlier
+            } else {
+                OptionalResult::NotCalibrated
+            };
+            (segment.role, result, voice_prompts::segment_hint(segment))
+        })
+        .collect()
+}
+
+/// "six body trackers plus left foot and right upper arm" and one sentence per
+/// optional tracker this calibration did not solve, with what that means.
+fn motion_success_text(
+    outcomes: &[(Role, voice_prompts::OptionalResult, String)],
+) -> (String, String) {
+    use voice_prompts::OptionalResult;
+    let solved: Vec<String> = outcomes
+        .iter()
+        .filter(|(_, result, _)| *result == OptionalResult::Calibrated)
+        .map(|(role, _, _)| core_role_label(*role).to_lowercase())
+        .collect();
+    let trackers = match solved.as_slice() {
+        [] => "the six body trackers".to_owned(),
+        [one] => format!("the six body trackers plus the {one}"),
+        [rest @ .., last] => format!(
+            "the six body trackers plus the {} and {last}",
+            rest.join(", ")
+        ),
+    };
+    let mut notes = Vec::new();
+    for (role, result, blocker) in outcomes {
+        let label = core_role_label(*role);
+        let foot = matches!(role, Role::LeftFoot | Role::RightFoot);
+        notes.push(match result {
+            OptionalResult::Calibrated => continue,
+            OptionalResult::KeptEarlier => format!(
+                "{label} not re-solved ({blocker}): it keeps its earlier calibration from this session."
+            ),
+            OptionalResult::NotCalibrated if foot => format!(
+                "{label} not calibrated ({blocker}): its orientation stays inferred from the shin; repeat the movement step to add it."
+            ),
+            OptionalResult::NotCalibrated => format!(
+                "{label} not calibrated ({blocker}): no elbow tracker is published for it; repeat the movement step to add it."
+            ),
+        });
+    }
+    (trackers, notes.join(" "))
 }
 
 /// Never solve more often than 250 Hz, even when datagrams arrive faster.
@@ -675,12 +785,41 @@ fn write_profile_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-/// Whether a restarted tracker identity carries a body role (its calibration is then void).
-fn reconnect_affects_assignment(identities: &[String], assignments: &[RoleAssignment]) -> bool {
-    identities.iter().any(|identity| {
-        let prefix = format!("{identity}/");
-        assignments.iter().any(|a| a.sensor_id.starts_with(&prefix))
-    })
+/// What a batch of restarted tracker identities means for the calibration.
+#[derive(Debug, PartialEq)]
+enum ReconnectEffect {
+    /// No restarted IMU carries a body role.
+    None,
+    /// A restarted IMU carries a core role: the calibration is void.
+    Core,
+    /// Only optional (foot, upper-arm) roles restarted: the calibration stays
+    /// and each listed sensor goes through `optional_sensor_restarted`.
+    Optional(Vec<(String, Role)>),
+}
+
+/// Classifies restarted tracker identities against the assignments. A core
+/// role anywhere in the batch wins over optional ones.
+fn reconnect_effect(identities: &[String], assignments: &[RoleAssignment]) -> ReconnectEffect {
+    let affected: Vec<&RoleAssignment> = assignments
+        .iter()
+        .filter(|a| {
+            identities
+                .iter()
+                .any(|identity| a.sensor_id.starts_with(&format!("{identity}/")))
+        })
+        .collect();
+    if affected.is_empty() {
+        ReconnectEffect::None
+    } else if affected.iter().any(|a| Role::CORE.contains(&a.role)) {
+        ReconnectEffect::Core
+    } else {
+        ReconnectEffect::Optional(
+            affected
+                .into_iter()
+                .map(|a| (a.sensor_id.clone(), a.role))
+                .collect(),
+        )
+    }
 }
 
 /// How an anchor-helper exit is reported.
@@ -1021,6 +1160,8 @@ struct Worker {
     motion_status_at: Option<f64>,
     /// Describes the forward reference of the last committed movement result.
     motion_reference_note: String,
+    /// Optional (foot, upper-arm) outcomes of the last committed movement result.
+    motion_optional: Vec<(Role, voice_prompts::OptionalResult, String)>,
 }
 
 impl Worker {
@@ -1211,6 +1352,7 @@ impl Worker {
             motion_status: None,
             motion_status_at: None,
             motion_reference_note: String::new(),
+            motion_optional: Vec::new(),
         }
     }
 
@@ -1459,6 +1601,7 @@ impl Worker {
         self.end_motion_session(now);
         self.motion_status = None;
         self.motion_status_at = None;
+        self.motion_optional.clear();
         match kind {
             CalibrationRequestKind::ForwardPose => self.calibration_request.start_forward(now),
             CalibrationRequestKind::MotionPose if self.motion_move_only => {
@@ -1528,7 +1671,11 @@ impl Worker {
             return now;
         };
         let ready = status.ready;
-        let summary = (!ready).then(|| motion_blocker_summary(&status));
+        // `None` with six trackers: the request keeps its six-tracker timing.
+        let optional_ready =
+            (!status.optional_segments.is_empty()).then(|| status.optional_ready());
+        let summary =
+            (!ready || optional_ready == Some(false)).then(|| motion_blocker_summary(&status));
         let reference_note = match (status.selected_reference, &status.headset) {
             (tracking_core::motion_calibration::MotionReference::Fused, _) => {
                 "forward from neck movement fused with the headset direction"
@@ -1539,8 +1686,13 @@ impl Worker {
             (_, Some(_)) => "forward from the headset direction",
             (_, None) => "forward as faced during the neutral capture",
         };
-        self.motion_status = Some(status);
-        if !self.calibration_request.observe_motion(now, ready, summary) {
+        if !self.calibration_request.observe_motion_with_optional(
+            now,
+            ready,
+            optional_ready,
+            summary,
+        ) {
+            self.motion_status = Some(status);
             return now;
         }
         let result = self
@@ -1552,7 +1704,18 @@ impl Worker {
             self.write_record(&Record::MotionFinish { at: now });
             self.motion_session_request = None;
             self.motion_reference_note = reference_note.into();
+            // The finish solved exactly the optional segments ready in this
+            // same-instant status sample.
+            let confirmed: Vec<Role> = self
+                .core
+                .manual_mount_adjustments()
+                .into_iter()
+                .filter(|mount| mount.confirmed)
+                .map(|mount| mount.role)
+                .collect();
+            self.motion_optional = motion_optional_outcomes(&status, &confirmed);
         }
+        self.motion_status = Some(status);
         let completed_at = self.clock();
         self.calibration_request
             .motion_finish_result(completed_at, result);
@@ -1569,6 +1732,45 @@ impl Worker {
             self.write_record(&Record::Clear { at: completed_at });
         }
         completed_at
+    }
+
+    /// (feet, upper arms) registered in the current movement session.
+    fn motion_optional_registered(&self) -> (bool, bool) {
+        let optional = self
+            .motion_status
+            .as_ref()
+            .map_or(&[][..], |status| status.optional_segments.as_slice());
+        (
+            optional
+                .iter()
+                .any(|s| matches!(s.role, Role::LeftFoot | Role::RightFoot)),
+            optional
+                .iter()
+                .any(|s| matches!(s.role, Role::LeftUpperArm | Role::RightUpperArm)),
+        )
+    }
+
+    /// The skiing pose solves only the six core roles: names each assigned
+    /// optional tracker that is still not direction-confirmed.
+    fn ski_optional_note(&self) -> String {
+        let pending: Vec<&str> = self
+            .core
+            .manual_mount_adjustments()
+            .into_iter()
+            .filter(|mount| {
+                tracking_core::motion_calibration::OPTIONAL_ROLES.contains(&mount.role)
+                    && !mount.confirmed
+            })
+            .map(|mount| core_role_label(mount.role))
+            .collect();
+        if pending.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " The skiing pose does not solve optional trackers; not calibrated: {}. Use Calibrate by movement, or confirm them under Advanced · manual mounting fallback.",
+                pending.join(", ")
+            )
+        }
     }
 
     fn calibration_view(&mut self, now: f64) -> CalibrationRequestView {
@@ -1588,11 +1790,17 @@ impl Worker {
                 CalibrationRequestPhase::WaitingStable => view.message.replace("Waiting for a stable neutral pose:", "Waiting for a clear, stable forward bend:")
                     .replace("Hold the neutral pose while calibration checks the headset and trackers.", "Hold the skiing pose while each tracker's movement axis is checked.")
                     .replace("is moving; wait for the tap and body motion to settle", "is still settling; hold this bend a moment longer"),
-                CalibrationRequestPhase::Captured => if self.request_preview {
-                    "Forward direction captured for all six body trackers. Stand upright again and test the bend directions. Desktop calibration: it is aligned to the headset automatically when one is worn (except in Desktop only mode).".into()
-                } else {
-                    "Forward direction captured for all six body trackers. Stand upright again; output follows the selected mode.".into()
-                },
+                CalibrationRequestPhase::Captured => {
+                    let next = if self.request_preview {
+                        "Stand upright again and test the bend directions. Desktop calibration: it is aligned to the headset automatically when one is worn (except in Desktop only mode)."
+                    } else {
+                        "Stand upright again; output follows the selected mode."
+                    };
+                    format!(
+                        "Forward direction captured for the six body trackers (chest, hip, thighs, calves). {next}{}",
+                        self.ski_optional_note()
+                    )
+                }
                 CalibrationRequestPhase::TimedOut | CalibrationRequestPhase::Cancelled => view.message.replace("Calibration", "Forward-bend capture"),
                 CalibrationRequestPhase::Idle | CalibrationRequestPhase::Moving => view.message,
             };
@@ -1601,18 +1809,25 @@ impl Worker {
                 CalibrationRequestPhase::Countdown if self.motion_move_only => "Get ready to move, facing the same direction as at neutral. After the tone: bow forward once as if greeting someone, then lift each knee twice (or do two slow squats).".into(),
                 CalibrationRequestPhase::Countdown => "Neutral capture starts in 3 seconds. Stand upright, feet under your hips, face forward and hold still. Start moving only after the next tone.".into(),
                 CalibrationRequestPhase::WaitingStable => view.message,
-                CalibrationRequestPhase::Moving => format!(
-                    "Move now ({:.0} s left): bow forward once, then lift each knee twice (or do two slow squats). Keep facing the same direction, knees pointing forward, no twisting.",
-                    view.seconds_remaining.ceil()
-                ),
+                CalibrationRequestPhase::Moving => {
+                    let (feet, arms) = self.motion_optional_registered();
+                    format!(
+                        "Move now ({:.0} s left): bow forward once, then lift each knee twice (or do two slow squats).{}{} Keep facing the same direction, knees pointing forward, no twisting.",
+                        view.seconds_remaining.ceil(),
+                        if feet { " During each knee lift let the foot hang relaxed, toes pointing down." } else { "" },
+                        if arms { " Then, standing upright, raise both arms straight forward to shoulder height, twice." } else { "" },
+                    )
+                }
                 CalibrationRequestPhase::Captured => {
                     let next = if self.request_preview {
                         "Stand upright and test the bend directions. Desktop calibration: nothing is sent; it is aligned to the headset automatically when one is worn (except in Desktop only mode)."
                     } else {
                         "Stand normally and test your movement; output follows the selected mode. While you move, the stance heading filter (if enabled) refines the leg directions."
                     };
+                    let (trackers, notes) = motion_success_text(&self.motion_optional);
+                    let notes = if notes.is_empty() { notes } else { format!(" {notes}") };
                     format!(
-                        "Movement calibration accepted for all six body trackers ({}). {next}",
+                        "Movement calibration accepted for {trackers} ({}).{notes} {next}",
                         self.motion_reference_note
                     )
                 }
@@ -1646,6 +1861,13 @@ impl Worker {
     fn calibration_audio_tick(&mut self, now: f64) {
         let view = self.calibration_view(now);
         let entered = self.calibration_audio_phase != view.phase;
+        if entered && view.phase == CalibrationRequestPhase::Moving && self.motion_status.is_none()
+        {
+            // The movement instruction names the registered optional
+            // trackers: wait for the session's first status sample, taken by
+            // the `motion_tick` that follows in the same calibration tick.
+            return;
+        }
         let kind = self.calibration_request_kind;
         let motion = kind == CalibrationRequestKind::MotionPose;
         match view.phase {
@@ -1675,7 +1897,8 @@ impl Worker {
             }
             CalibrationRequestPhase::Moving if entered => {
                 self.motion_hint_at = Some(now + MOTION_FIRST_HINT_SECS);
-                let text = self.with_height_note(voice_prompts::CALIBRATION_MOVE);
+                let (feet, arms) = self.motion_optional_registered();
+                let text = self.with_height_note(&voice_prompts::calibration_move(feet, arms));
                 self.calibration_audio
                     .play(Prompt::say(Some(Cue::Move), text));
             }
@@ -1694,11 +1917,16 @@ impl Worker {
             }
             CalibrationRequestPhase::Captured if entered => {
                 let text = if motion {
-                    voice_prompts::CALIBRATION_COMPLETE
+                    let optional: Vec<_> = self
+                        .motion_optional
+                        .iter()
+                        .map(|(role, result, _)| (*role, *result))
+                        .collect();
+                    voice_prompts::motion_complete(&optional)
                 } else {
-                    voice_prompts::CAPTURED
+                    voice_prompts::CAPTURED.to_owned()
                 };
-                let text = self.with_height_note(text);
+                let text = self.with_height_note(&text);
                 self.calibration_audio
                     .play(Prompt::say(Some(Cue::Success), text));
             }
@@ -2361,23 +2589,47 @@ impl Worker {
             self.message(notice);
         }
         let assignments = self.core.export_profile().assignments;
-        // Only a restarted IMU that carries a body role voids the calibration; a
-        // spare tracker rebooting, or a same-boot Wi-Fi re-handshake, does not.
-        if reconnect_affects_assignment(&reconnected, &assignments) {
-            self.invalidate_calibration_request(
-                now,
-                "An assigned tracker restarted. Start a new countdown after reconnection.",
-            );
-            let was_calibrated = self.core.calibration_forward().is_some();
-            self.core.clear_calibration();
-            self.message("An assigned tracker restarted. Recalibrate before live output.");
-            self.write_record(&Record::Clear { at: now });
-            if was_calibrated {
-                // The user in the headset hears why tracking stopped.
-                self.calibration_audio.play(Prompt::say(
-                    Some(Cue::Failure),
-                    voice_prompts::tracker_restarted(self.gesture),
-                ));
+        // Only a restarted IMU that carries a core body role voids the
+        // calibration; a spare tracker rebooting, or a same-boot Wi-Fi
+        // re-handshake, does not. A restarted optional (foot, upper-arm) IMU
+        // is handed to the core, which re-acquires or drops only that role.
+        match reconnect_effect(&reconnected, &assignments) {
+            ReconnectEffect::None => {}
+            ReconnectEffect::Core => {
+                self.invalidate_calibration_request(
+                    now,
+                    "An assigned tracker restarted. Start a new countdown after reconnection.",
+                );
+                let was_calibrated = self.core.calibration_forward().is_some();
+                self.core.clear_calibration();
+                self.message("An assigned tracker restarted. Recalibrate before live output.");
+                self.write_record(&Record::Clear { at: now });
+                if was_calibrated {
+                    // The user in the headset hears why tracking stopped.
+                    self.calibration_audio.play(Prompt::say(
+                        Some(Cue::Failure),
+                        voice_prompts::tracker_restarted(self.gesture),
+                    ));
+                }
+            }
+            ReconnectEffect::Optional(sensors) => {
+                let was_calibrated = self.core.calibration_forward().is_some();
+                let realigns = self.core.config().estimator.optional_heading.enable_foot;
+                for (id, _) in sensors {
+                    let Some(role) = self.core.optional_sensor_restarted(&id) else {
+                        continue;
+                    };
+                    self.write_record(&Record::OptionalRestart { at: now, id });
+                    self.message(voice_prompts::optional_tracker_restarted_text(
+                        role, realigns,
+                    ));
+                    if was_calibrated {
+                        self.calibration_audio.play(Prompt::say(
+                            None,
+                            voice_prompts::optional_tracker_restarted(role, realigns),
+                        ));
+                    }
+                }
             }
         }
         for measurement in measurements {
@@ -3165,14 +3417,72 @@ mod worker_loop_tests {
             sensor_id: "aa:bb/0".into(),
             role: Role::Hip,
         }];
-        assert!(!reconnect_affects_assignment(&[], &assignments));
+        assert_eq!(reconnect_effect(&[], &assignments), ReconnectEffect::None);
         for (identity, affected) in [("cc:dd", false), ("aa:b", false), ("aa:bb", true)] {
             let identities = [identity.to_owned()];
             assert_eq!(
-                reconnect_affects_assignment(&identities, &assignments),
-                affected
+                reconnect_effect(&identities, &assignments),
+                if affected {
+                    ReconnectEffect::Core
+                } else {
+                    ReconnectEffect::None
+                }
             );
         }
+    }
+
+    #[test]
+    fn optional_tracker_restarts_keep_the_calibration_unless_a_core_one_restarts_too() {
+        let assign = |id: &str, role| RoleAssignment {
+            sensor_id: id.into(),
+            role,
+        };
+        let assignments = vec![
+            assign("01:00/0", Role::Hip),
+            assign("02:00/0", Role::LeftFoot),
+            assign("03:00/0", Role::RightUpperArm),
+            assign("03:00/1", Role::LeftUpperArm),
+        ];
+        let ids = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            reconnect_effect(&ids(&["02:00"]), &assignments),
+            ReconnectEffect::Optional(vec![("02:00/0".into(), Role::LeftFoot)])
+        );
+        // One device carrying two optional IMUs: both are reported.
+        assert_eq!(
+            reconnect_effect(&ids(&["03:00"]), &assignments),
+            ReconnectEffect::Optional(vec![
+                ("03:00/0".into(), Role::RightUpperArm),
+                ("03:00/1".into(), Role::LeftUpperArm),
+            ])
+        );
+        // A core restart in the same batch wins.
+        assert_eq!(
+            reconnect_effect(&ids(&["02:00", "01:00"]), &assignments),
+            ReconnectEffect::Core
+        );
+        assert_eq!(
+            reconnect_effect(&ids(&["04:00"]), &assignments),
+            ReconnectEffect::None
+        );
+    }
+
+    #[test]
+    fn optional_restart_records_round_trip_and_old_events_still_parse() {
+        let text = serde_json::to_string(&Record::OptionalRestart {
+            at: 1.5,
+            id: "02:00/0".into(),
+        })
+        .unwrap();
+        assert!(text.contains("\"event\":\"optional_restart\""), "{text}");
+        assert!(matches!(
+            serde_json::from_str::<Record>(&text).unwrap(),
+            Record::OptionalRestart { id, .. } if id == "02:00/0"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Record>(r#"{"event":"clear","at":2.0}"#).unwrap(),
+            Record::Clear { .. }
+        ));
     }
 
     #[test]
@@ -3626,6 +3936,102 @@ mod worker_loop_tests {
             assert!(summary.contains(label), "{summary}");
         }
         assert!(!summary.contains("LeftThigh:"), "{summary}");
+        assert!(!summary.contains("optional"), "{summary}");
+
+        // Optional segments are listed after the core and marked optional.
+        let mut status = status;
+        let mut foot = status.segments[0].clone();
+        foot.role = Role::LeftFoot;
+        foot.ready = false;
+        foot.blockers = vec![tracking_core::motion_calibration::MotionBlocker {
+            gate: tracking_core::motion_calibration::MotionGate::Excitation,
+            message: "LeftFoot: tilt further".into(),
+        }];
+        status.optional_segments = vec![foot];
+        let summary = motion_blocker_summary(&status);
+        assert!(
+            summary.ends_with("Left foot (optional): tilt further"),
+            "{summary}"
+        );
+    }
+
+    fn optional_segment(
+        role: Role,
+        ready: bool,
+    ) -> tracking_core::motion_calibration::MotionSegmentStatus {
+        use tracking_core::motion_calibration::{MotionBlocker, MotionCalibrator, MotionGate};
+        let mut segment = MotionCalibrator::new(Default::default())
+            .unwrap()
+            .status()
+            .segments[0]
+            .clone();
+        segment.role = role;
+        segment.ready = ready;
+        segment.blockers = if ready {
+            Vec::new()
+        } else {
+            vec![MotionBlocker {
+                gate: MotionGate::Excitation,
+                message: format!("{role:?}: tilted too little"),
+            }]
+        };
+        segment
+    }
+
+    #[test]
+    fn movement_success_text_names_what_was_and_was_not_calibrated() {
+        use voice_prompts::OptionalResult;
+        let mut status =
+            tracking_core::motion_calibration::MotionCalibrator::new(Default::default())
+                .unwrap()
+                .status();
+        // Six trackers: exactly the six, no notes.
+        let outcomes = motion_optional_outcomes(&status, &[]);
+        assert!(outcomes.is_empty());
+        assert_eq!(
+            motion_success_text(&outcomes),
+            ("the six body trackers".to_owned(), String::new())
+        );
+
+        status.optional_segments = vec![
+            optional_segment(Role::LeftFoot, false),
+            optional_segment(Role::RightFoot, true),
+            optional_segment(Role::LeftUpperArm, false),
+            optional_segment(Role::RightUpperArm, true),
+        ];
+        // The left upper arm stays confirmed from an earlier calibration.
+        let outcomes = motion_optional_outcomes(&status, &[Role::LeftUpperArm, Role::Hip]);
+        let results: Vec<_> = outcomes
+            .iter()
+            .map(|(role, result, _)| (*role, *result))
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                (Role::LeftFoot, OptionalResult::NotCalibrated),
+                (Role::RightFoot, OptionalResult::Calibrated),
+                (Role::LeftUpperArm, OptionalResult::KeptEarlier),
+                (Role::RightUpperArm, OptionalResult::Calibrated),
+            ]
+        );
+        let (trackers, notes) = motion_success_text(&outcomes);
+        assert_eq!(
+            trackers,
+            "the six body trackers plus the right foot and right upper arm"
+        );
+        assert!(
+            notes.starts_with("Left foot not calibrated (tilt further: in a knee lift let the foot hang, toes down): its orientation stays inferred from the shin; repeat the movement step to add it."),
+            "{notes}"
+        );
+        assert!(notes.contains("Left upper arm not re-solved"), "{notes}");
+        assert!(!notes.contains("Right foot"), "{notes}");
+
+        let outcomes = motion_optional_outcomes(&status, &[]);
+        let (_, notes) = motion_success_text(&outcomes);
+        assert!(
+            notes.contains("Left upper arm not calibrated (tilt further: stand upright, raise both arms forward): no elbow tracker is published for it"),
+            "{notes}"
+        );
     }
 }
 
@@ -4043,6 +4449,187 @@ mod tracking_space_tests {
         let partial: EstimatorSettings =
             serde_json::from_str(r#"{"prediction":false,"angular_velocity_output":true}"#).unwrap();
         assert!(!partial.prediction && partial.angular_velocity_output && partial.auto_rebase);
+        assert_eq!(partial.foot_lock_tolerance, 1.0);
+    }
+
+    #[test]
+    fn optional_heading_switches_default_on_in_the_app_and_reach_the_core() {
+        let settings = EstimatorSettings::default();
+        assert!(settings.foot_heading && settings.foot_anchor && settings.arm_heading);
+        // The core's own defaults stay off; the app turns them on.
+        let core = TrackingConfig::default().estimator.optional_heading;
+        assert!(!core.enable_foot && !core.enable_foot_anchor && !core.enable_arm);
+        let config = config_with_estimator(&TrackingConfig::default(), &settings).unwrap();
+        let applied = &config.estimator.optional_heading;
+        assert!(applied.enable_foot && applied.enable_foot_anchor && applied.enable_arm);
+        // Tuning values are left at the core defaults.
+        assert_eq!(applied.foot_deadband_degrees, core.foot_deadband_degrees);
+        for (foot, anchor, arm) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let next = EstimatorSettings {
+                foot_heading: foot,
+                foot_anchor: anchor,
+                arm_heading: arm,
+                ..settings
+            };
+            let o = config_with_estimator(&TrackingConfig::default(), &next)
+                .unwrap()
+                .estimator
+                .optional_heading;
+            assert_eq!(
+                (o.enable_foot, o.enable_foot_anchor, o.enable_arm),
+                (foot, anchor, arm)
+            );
+            let back: EstimatorSettings =
+                serde_json::from_str(&serde_json::to_string(&next).unwrap()).unwrap();
+            assert_eq!(back, next);
+        }
+        // Settings saved before these switches existed load with the app
+        // defaults (on), deliberately, like every other estimator layer.
+        let old: EstimatorSettings = serde_json::from_str(
+            r#"{"prediction":true,"prediction_lead_ms":0.0,"hmd_extrapolation":true,"auto_rebase":true,"stance_heading":false,"leg_ik":true,"angular_velocity_output":false,"foot_lock_tolerance":1.0,"foot_plant_stickiness":1.0}"#,
+        )
+        .unwrap();
+        assert!(old.foot_heading && old.foot_anchor && old.arm_heading);
+        assert!(!old.stance_heading);
+    }
+
+    #[test]
+    fn foot_lock_tolerance_scales_both_lock_radii_from_their_defaults() {
+        let defaults = tracking_core::leg_ik::LegIkConfig::default();
+        let settings = EstimatorSettings::default();
+        assert_eq!(settings.foot_lock_tolerance, 1.0);
+        // Persistence round trip, and settings saved before this option.
+        let json = serde_json::to_string(&EstimatorSettings {
+            foot_lock_tolerance: 1.5,
+            ..settings
+        })
+        .unwrap();
+        let back: EstimatorSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.foot_lock_tolerance, 1.5);
+        let old: EstimatorSettings =
+            serde_json::from_str(r#"{"prediction":true,"leg_ik":true}"#).unwrap();
+        assert_eq!(old.foot_lock_tolerance, 1.0);
+        for k in [0.5_f32, 1.0, 2.0] {
+            let tuned = EstimatorSettings {
+                foot_lock_tolerance: k,
+                ..settings
+            };
+            let config = config_with_estimator(&TrackingConfig::default(), &tuned).unwrap();
+            let ik = config.estimator.leg_ik;
+            assert_eq!(ik.lock_break_m, defaults.lock_break_m * k, "{k}");
+            assert_eq!(
+                ik.anchor_pair_break_m,
+                defaults.anchor_pair_break_m * k,
+                "{k}"
+            );
+            // Nothing else is scaled.
+            assert_eq!(
+                tracking_core::leg_ik::LegIkConfig {
+                    lock_break_m: defaults.lock_break_m,
+                    anchor_pair_break_m: defaults.anchor_pair_break_m,
+                    ..ik
+                },
+                defaults
+            );
+            assert_eq!(
+                config.estimator.contact,
+                TrackingConfig::default().estimator.contact
+            );
+            // Idempotent: applying the same settings to the result changes nothing.
+            let again = config_with_estimator(&config, &tuned).unwrap();
+            assert_eq!(again.estimator.leg_ik, ik, "{k}");
+            // Absolute: a different value from a scaled config does not compound.
+            let back = config_with_estimator(&config, &settings).unwrap();
+            assert_eq!(back.estimator.leg_ik, defaults, "{k}");
+        }
+        for k in [0.49_f32, 2.01, 0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let bad = EstimatorSettings {
+                foot_lock_tolerance: k,
+                ..settings
+            };
+            let error = config_with_estimator(&TrackingConfig::default(), &bad).unwrap_err();
+            assert!(error.contains("Foot lock tolerance"), "{k}: {error}");
+        }
+    }
+
+    #[test]
+    fn foot_planting_scales_only_the_foot_lock_contact_gate_from_its_defaults() {
+        use tracking_core::contact::ContactConfig;
+        let lock = ContactConfig::foot_lock();
+        let settings = EstimatorSettings::default();
+        assert_eq!(settings.foot_plant_stickiness, 1.0);
+        let json = serde_json::to_string(&EstimatorSettings {
+            foot_plant_stickiness: 0.7,
+            ..settings
+        })
+        .unwrap();
+        let back: EstimatorSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.foot_plant_stickiness, 0.7);
+        let old: EstimatorSettings =
+            serde_json::from_str(r#"{"leg_ik":true,"foot_lock_tolerance":1.5}"#).unwrap();
+        assert_eq!(old.foot_plant_stickiness, 1.0);
+        let base = config_with_estimator(&TrackingConfig::default(), &settings).unwrap();
+        assert_eq!(base.estimator.lock_contact, lock);
+        for k in [0.5_f32, 1.0, 2.0] {
+            let tuned = EstimatorSettings {
+                foot_plant_stickiness: k,
+                ..settings
+            };
+            // `config_with_estimator` validates the result: the range ends pass.
+            let config = config_with_estimator(&TrackingConfig::default(), &tuned).unwrap();
+            let c = config.estimator.lock_contact;
+            assert_eq!(c.enter_speed_mps, lock.enter_speed_mps * k);
+            assert_eq!(c.enter_height_m, lock.enter_height_m * k);
+            assert_eq!(c.enter_yaw_rate_dps, lock.enter_yaw_rate_dps * k);
+            assert_eq!(c.exit_speed_mps, lock.exit_speed_mps * k);
+            assert_eq!(c.exit_height_m, lock.exit_height_m * k);
+            assert_eq!(c.exit_yaw_rate_dps, lock.exit_yaw_rate_dps * k);
+            assert_eq!(c.exit_vertical_speed_mps, lock.exit_vertical_speed_mps * k);
+            assert_eq!(c.max_planted_yaw_degrees, lock.max_planted_yaw_degrees * k);
+            assert_eq!(c.settle_secs, lock.settle_secs / k);
+            assert_eq!(c.max_gap_secs, lock.max_gap_secs);
+            // The stance gate and the lock radii are untouched.
+            assert_eq!(config.estimator.contact, ContactConfig::default());
+            assert_eq!(config.estimator.leg_ik, base.estimator.leg_ik);
+            // Idempotent and absolute.
+            let again = config_with_estimator(&config, &tuned).unwrap();
+            assert_eq!(again.estimator.lock_contact, c);
+            let back = config_with_estimator(&config, &settings).unwrap();
+            assert_eq!(back.estimator.lock_contact, lock);
+        }
+        // Independent of the foot lock tolerance, both ways.
+        let both = EstimatorSettings {
+            foot_plant_stickiness: 2.0,
+            foot_lock_tolerance: 0.5,
+            ..settings
+        };
+        let config = config_with_estimator(&TrackingConfig::default(), &both).unwrap();
+        let only_tolerance = config_with_estimator(
+            &TrackingConfig::default(),
+            &EstimatorSettings {
+                foot_lock_tolerance: 0.5,
+                ..settings
+            },
+        )
+        .unwrap();
+        assert_eq!(config.estimator.leg_ik, only_tolerance.estimator.leg_ik);
+        assert_eq!(
+            config.estimator.lock_contact,
+            lock.with_stickiness(2.0),
+            "tolerance changed the gate"
+        );
+        for k in [0.49_f32, 2.01, 0.0, f32::NAN, f32::NEG_INFINITY] {
+            let bad = EstimatorSettings {
+                foot_plant_stickiness: k,
+                ..settings
+            };
+            let error = config_with_estimator(&TrackingConfig::default(), &bad).unwrap_err();
+            assert!(error.contains("Foot planting"), "{k}: {error}");
+        }
     }
 
     #[test]

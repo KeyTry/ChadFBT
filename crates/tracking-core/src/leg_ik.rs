@@ -3,11 +3,54 @@
 //! Top-down forward kinematics (FK) from the absolute headset pushes every upstream
 //! model error (neck offset, spine shape, bone lengths, residual yaw) into the feet.
 //! When the contact layer hypothesises that an ankle is a stationary point, this
-//! module distributes part of that residual into the pelvis (root correction),
-//! pins the ankle to its anchor (foot lock) and gives an un-instrumented foot a
-//! flat orientation. [`SupportFloor`] runs before it (and before the contact
-//! layer): it translates the pelvis and legs vertically so the support foot rests
-//! on the floor, within a budget that grows with torso flexion.
+//! module moves that residual into the pelvis (root correction), pins the ankle
+//! to its anchor (foot lock) and gives an un-instrumented foot a flat
+//! orientation. [`SupportFloor`] runs before it (and before the contact layer):
+//! it translates the pelvis and legs vertically so the support foot rests on the
+//! floor, within a budget that grows with torso flexion.
+//!
+//! Root correction (changed 2026-11-17; synthetic regressions and one replay
+//! only, worn validation pending): the pelvis offset is
+//! `clamp(root_gain · mean_s(anchor_s − FK ankle_s), limit)` over the anchors
+//! that survive this frame's lock breaks, in the same frame, with the default
+//! gain 1 and a larger limit in double support. Order within a frame: anchor
+//! capture and creep; lock breaks (pair break, then the per-foot radius against
+//! a provisional target of the remaining anchors); the final target. An anchor
+//! that breaks this frame does not move this frame's pelvis. Across a change of
+//! the anchor set or of the root configuration only the motion of the feet
+//! anchored in both frames moves the published pelvis; the rest goes into a
+//! transition offset that decays with `root_tau_secs` (see Step 3). When no
+//! anchored foot continues, the feet the contact layer un-planted this frame
+//! stand in for them, so the pelvis stays continuous through that frame's FK
+//! motion; feet released by a break never move it. With an unchanged set and
+//! configuration the correction is the target, anchor creep included.
+//!
+//! Rationale (a model assumption, not a measurement): the legs are modelled as
+//! rigid bones with well-coupled sensors that in double support close the chain
+//! between the anchors, while the head-down torso chain is two rigid rods driven
+//! by sensors on soft tissue; so in contact the chain-closure residual is put in
+//! the unmeasured spine, not in the measured legs. The former low-pass of a 60 %
+//! share put 40 % of every torso-chain error, and all of its fast part, into
+//! pelvis and knees. Costs: a false contact hypothesis drags the pelvis by the
+//! whole anchor error up to the limit (by half of it in double support); the
+//! pelvis position in contact inherits leg-orientation and anchor errors
+//! instead of torso-chain errors; and a foot is captured where it is shown (FK
+//! ankle plus the current correction), so at gain 1 the pelvis offset is handed
+//! from foot to foot unchanged through alternating steps (the 0.6 gain shrank
+//! it by 40 % per handoff). It is bounded by the limit and removed only by
+//! anchor creep beyond its deadzone or when both feet unplant. A design
+//! consequence, not a measurement.
+//!
+//! Pair break (same date and status): with gain 1 in double support both feet
+//! are left with equal and opposite errors, so the per-foot lock radius cannot
+//! tell which hypothesis is false and would release both. The two anchors are
+//! tied together by measured leg geometry; when their errors against the
+//! head-down chain differ by more than `anchor_pair_break_m` (plus the torso
+//! slack), one of them is false, and the chain is the only third opinion: the
+//! foot farther from it is released (both on an exact tie). A heuristic
+//! arbiter, wrong when the torso-chain error happens to point at the truly
+//! stationary foot. The per-foot rule never uses the published correction, so
+//! the decaying transition offset never breaks a lock by itself.
 //!
 //! Inputs and outputs use right-handed standing space: meters, +Y up, -Z forward.
 //! A segment rotation maps bone-local axes to standing space; bone +Y points from
@@ -98,10 +141,12 @@ pub struct LegIkConfig {
     /// Gain `k` of the torso's horizontal uncertainty
     /// `k·(neck_to_chest·sin chest tilt + chest_to_hip·sin spine tilt)`, counting
     /// forward and sideways tilt only ([`TorsoFlexion::bow_horizontal_m`]), added to
-    /// `root_max_m`, `lock_break_m` and `anchor_deadzone_m`. Zero restores the
-    /// fixed limits. The default 0.3 makes the lock radius 7 cm + 0.3·0.58 m·sin θ
-    /// (≈ 24 cm in a 75° bow), which covers the 2–15 cm horizontal ankle errors the
-    /// first live session showed in bows (head-down chain, before any correction).
+    /// `root_max_m`, `root_max_double_m`, `lock_break_m`, `anchor_pair_break_m`
+    /// and `anchor_deadzone_m`.
+    /// Zero restores the fixed limits. The default 0.3 makes the lock radius
+    /// 7 cm + 0.3·0.58 m·sin θ (≈ 24 cm in a 75° bow), which covers the 2–15 cm
+    /// horizontal ankle errors the first live session showed in bows (head-down
+    /// chain, before any correction).
     pub torso_slack_gain: f32,
     /// Anchor creep ignores this much horizontal anchor-to-FK error.
     pub anchor_deadzone_m: f32,
@@ -117,15 +162,33 @@ pub struct LegIkConfig {
     pub anchor_vertical_tau_secs: f32,
     pub planted_floor_full_m: f32,
     pub planted_floor_zero_m: f32,
-    /// Fraction of the mean anchor error moved into the pelvis.
+    /// Fraction of the mean anchor error moved into the pelvis, in the same
+    /// frame. The default 1 puts the whole chain-closure residual of a planted
+    /// stance into the unmeasured torso instead of the measured legs (see the
+    /// module documentation for the cost of that choice).
     pub root_gain: f32,
-    /// Magnitude clamp of the root-correction target (plus the torso slack).
+    /// Magnitude clamp of the root-correction target with one anchored foot
+    /// (plus the torso slack).
     pub root_max_m: f32,
-    /// Low-pass (and decay) time constant of the root correction.
+    /// Magnitude clamp of the root-correction target with both feet anchored
+    /// (plus the torso slack). Double support closes the chain through two
+    /// legs, so it is allowed to explain a larger torso-chain error.
+    pub root_max_double_m: f32,
+    /// Decay time constant of the offset left by a change of the anchor set
+    /// (plant, unplant, lock break, single/double limit switch, root-correction
+    /// switch) and so of the correction after the last foot unplants. It is not
+    /// a low-pass of the error: with an unchanged anchor set the correction
+    /// equals its target in the same frame.
     pub root_tau_secs: f32,
     /// Remaining error after root correction above which the lock breaks (plus
-    /// the torso slack).
+    /// the torso slack). Judged against the target of the anchors that remain
+    /// after the pair break, never with the decaying transition offset.
     pub lock_break_m: f32,
+    /// Pair break: with both feet anchored, when the two anchors' errors
+    /// against the head-down chain differ by more than this (plus the torso
+    /// slack), the foot with the larger error is released (both on an exact
+    /// tie). Evaluated before the per-foot `lock_break_m` rule.
+    pub anchor_pair_break_m: f32,
     /// Distance kept inside the full-flexion reach limit, bounded by full extension.
     /// Full extension is allowed; a positive minimum also avoids division by zero.
     pub reach_margin_m: f32,
@@ -147,8 +210,16 @@ pub struct LegIkConfig {
     /// Not in the spec: bounds the release offset so a tracking-space jump does
     /// not drag a foot across the room while it decays.
     pub release_offset_max_m: f32,
-    /// Plant weight ramps 0 -> 1 (and back) over this time.
+    /// Plant weight ramps 0 -> 1 (and back) over this time. The flat-foot
+    /// blend ramps from 0 at each pin; the ankle pin of an existing anchor
+    /// ramps on and off with it (a newly captured, pinned anchor starts fully
+    /// pinned, since it is captured where the ankle is shown).
     pub plant_ramp_secs: f32,
+    /// In `TrackingCore`: a foot is anchored (pelvis follows it) while the
+    /// foot-lock gate pins it, or while the stance gate holds both feet planted
+    /// (double support), even if the pin has let go. False: anchored only while
+    /// pinned (the behaviour from 2026-11-17 round 5). Not used by the solver.
+    pub double_support_anchor_enabled: bool,
     /// Calf tilt from vertical below which the flat-foot tilt weight is 1.
     pub flat_full_tilt_rad: f32,
     /// Calf tilt from vertical above which the flat-foot tilt weight is 0.
@@ -185,15 +256,18 @@ impl Default for LegIkConfig {
             anchor_vertical_tau_secs: 0.3,
             planted_floor_full_m: 0.03,
             planted_floor_zero_m: 0.08,
-            root_gain: 0.6,
+            root_gain: 1.0,
             root_max_m: 0.05,
+            root_max_double_m: 0.10,
             root_tau_secs: 0.06,
             lock_break_m: 0.07,
+            anchor_pair_break_m: 0.10,
             reach_margin_m: 0.001,
             knee_flex_slack_rad: 1.0_f32.to_radians(),
             release_tau_secs: 0.1,
             release_offset_max_m: 0.25,
             plant_ramp_secs: 0.08,
+            double_support_anchor_enabled: true,
             flat_full_tilt_rad: 40.0_f32.to_radians(),
             flat_zero_tilt_rad: 60.0_f32.to_radians(),
             heading_follow_tau_secs: 1.0,
@@ -251,8 +325,10 @@ impl LegIkConfig {
                 d.root_gain
             },
             root_max_m: nonneg(self.root_max_m, d.root_max_m),
+            root_max_double_m: nonneg(self.root_max_double_m, d.root_max_double_m),
             root_tau_secs: nonneg(self.root_tau_secs, d.root_tau_secs),
             lock_break_m: nonneg(self.lock_break_m, d.lock_break_m),
+            anchor_pair_break_m: nonneg(self.anchor_pair_break_m, d.anchor_pair_break_m),
             reach_margin_m: nonneg(self.reach_margin_m, d.reach_margin_m),
             knee_flex_slack_rad: nonneg(self.knee_flex_slack_rad, d.knee_flex_slack_rad),
             release_tau_secs: nonneg(self.release_tau_secs, d.release_tau_secs),
@@ -313,8 +389,13 @@ pub struct LegIkInput {
     /// A measured, direction-certified foot IMU orientation. Always wins over the
     /// inferred flat foot. An invalid quaternion is treated as `None`.
     pub measured_foot_rotations: [Option<Quat>; 2],
-    /// Stationary-point hypotheses from the contact layer.
+    /// Stationary-point hypotheses from the contact layer: the foot may hold
+    /// an anchor (root correction, lock-break and pair rules all act on it).
     pub planted: [bool; 2],
+    /// The foot lock may steer this ankle to its anchor and flatten the foot.
+    /// Only meaningful together with `planted`. An anchored, unpinned foot
+    /// moves the pelvis but its ankle follows the leg model.
+    pub pinned: [bool; 2],
     pub neck_to_chest_m: f32,
     pub chest_to_hip_m: f32,
     /// Unused by the current model.
@@ -350,11 +431,18 @@ pub struct LegIkOutput {
     pub knees: [Vec3; 2],
     pub ankles: [Vec3; 2],
     pub foot_rotations: [Quat; 2],
-    /// The ankle was steered to its anchor this frame. It sits on the anchor
-    /// unless the bone lengths or the measured-flexion guard stopped it along
-    /// the hip-anchor line.
+    /// The ankle was steered toward its anchor this frame (pin weight above
+    /// zero). Fully pinned, it sits on the anchor unless the bone lengths or the
+    /// measured-flexion guard stopped it along the hip-anchor line.
     pub foot_locked: [bool; 2],
-    /// Anchor minus root-corrected FK ankle (0 without an anchor).
+    /// The foot holds an anchor after this frame's breaks: the pelvis follows
+    /// it, whether or not its ankle is pinned.
+    pub anchored: [bool; 2],
+    /// Distance from the anchor to the FK ankle moved by the published root
+    /// correction (target plus transition offset): what the leg has to absorb
+    /// this frame (0 without an anchor). The lock-break test uses a target
+    /// without the transition offset, so during a transition this can exceed
+    /// `lock_break_m` without a break.
     pub lock_error_m: [f32; 2],
     /// The lock broke; the contact layer should force-release this foot. Repeated
     /// every frame until `planted` goes false.
@@ -364,9 +452,13 @@ pub struct LegIkOutput {
     /// Applied flat-foot blend weight (0 = rigid with calf, 1 = flat).
     pub flat_weight: [f32; 2],
     /// Lock-break radius and root-correction limit used this frame (meters):
-    /// the configured values plus the torso slack.
+    /// the configured values plus the torso slack. The limit is `root_max_m`
+    /// with fewer than two anchors and `root_max_double_m` with two.
     pub lock_break_m: f32,
     pub root_max_m: f32,
+    /// The limit shortened this frame's root-correction target; the rest of
+    /// the anchor error is left to the foot lock (and the lock break).
+    pub root_limited: bool,
     pub status: LegIkStatus,
 }
 
@@ -374,6 +466,8 @@ pub struct LegIkOutput {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LegIkDiagnostics {
     pub foot_locked: [bool; 2],
+    #[serde(default)]
+    pub anchored: [bool; 2],
     pub lock_error_m: [f32; 2],
     pub release_requests: [bool; 2],
     pub root_correction: [f32; 3],
@@ -382,6 +476,8 @@ pub struct LegIkDiagnostics {
     pub lock_break_m: f32,
     #[serde(default)]
     pub root_max_m: f32,
+    #[serde(default)]
+    pub root_limited: bool,
     pub status: LegIkStatus,
 }
 
@@ -389,12 +485,14 @@ impl LegIkOutput {
     pub fn diagnostics(&self) -> LegIkDiagnostics {
         LegIkDiagnostics {
             foot_locked: self.foot_locked,
+            anchored: self.anchored,
             lock_error_m: self.lock_error_m,
             release_requests: self.release_requests,
             root_correction: self.root_correction,
             flat_weight: self.flat_weight,
             lock_break_m: self.lock_break_m,
             root_max_m: self.root_max_m,
+            root_limited: self.root_limited,
             status: self.status,
         }
     }
@@ -725,26 +823,101 @@ struct FootState {
     /// The lock broke while the contact layer still reports `planted`.
     broken: bool,
     release_offset: Vec3,
+    /// Flat-foot blend weight, ramped while the foot is pinned.
     plant_weight: f32,
+    /// How far the ankle is steered to its anchor (0 = follows the leg model).
+    pin_weight: f32,
     flat_heading: Option<f32>,
     published_ankle: Option<Vec3>,
+}
+
+/// The anchors a root-correction target is computed from (none while root
+/// correction is off) and the configuration it uses.
+#[derive(Clone, Copy, Debug)]
+struct RootBasis {
+    anchors: [Option<Vec3>; 2],
+    gain: f32,
+    max_single_m: f32,
+    max_double_m: f32,
+    slack_gain: f32,
+}
+
+impl RootBasis {
+    fn empty(cfg: &LegIkConfig) -> Self {
+        Self {
+            anchors: [None; 2],
+            gain: cfg.root_gain,
+            max_single_m: cfg.root_max_m,
+            max_double_m: cfg.root_max_double_m,
+            slack_gain: cfg.torso_slack_gain,
+        }
+    }
+
+    /// The same configuration with only the anchors of the feet in `mask`.
+    fn masked(&self, anchors: [Option<Vec3>; 2], mask: [bool; 2]) -> Self {
+        Self {
+            anchors: [0, 1].map(|s| anchors[s].filter(|_| mask[s])),
+            ..*self
+        }
+    }
+
+    /// `clamp_length_max(gain · mean_s(anchor_s − ankle_s), limit)` with the
+    /// single- or double-support limit plus `slack`; zero without anchors.
+    /// Returns the target, the limit used and whether the clamp shortened it.
+    fn target(&self, ankles: [Vec3; 2], slack: f32) -> (Vec3, f32, bool) {
+        let mut sum = Vec3::ZERO;
+        let mut count = 0_u8;
+        for (anchor, ankle) in self.anchors.iter().zip(ankles) {
+            if let Some(anchor) = anchor {
+                sum += *anchor - ankle;
+                count += 1;
+            }
+        }
+        let limit = if count >= 2 {
+            self.max_double_m
+        } else {
+            self.max_single_m
+        } + slack;
+        if count == 0 {
+            return (Vec3::ZERO, limit, false);
+        }
+        let raw = sum / f32::from(count) * self.gain;
+        let target = raw.clamp_length_max(limit);
+        (target, limit, target != raw)
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct LegIkSolver {
     config: LegIkConfig,
     last_at: Option<f64>,
+    /// Published pelvis translation: this frame's target plus `transition`.
     correction: Vec3,
+    /// Decaying offset that absorbs the target's jump when the anchor set (or
+    /// the root configuration) changes, so the pelvis never steps.
+    transition: Vec3,
+    /// The previous frame's final target: its anchors and configuration, the
+    /// FK ankles and torso slack it used, and its value.
+    last_root: RootBasis,
+    last_root_ankles: [Vec3; 2],
+    last_root_slack: f32,
+    last_root_target: Vec3,
     feet: [FootState; 2],
     last_output: Option<LegIkOutput>,
 }
 
 impl LegIkSolver {
     pub fn new(config: LegIkConfig) -> Self {
+        let config = config.sanitized();
         Self {
-            config: config.sanitized(),
+            config,
             last_at: None,
             correction: Vec3::ZERO,
+            transition: Vec3::ZERO,
+            last_root: RootBasis::empty(&config),
+            last_root_ankles: [Vec3::ZERO; 2],
+            last_root_slack: 0.0,
+            last_root_target: Vec3::ZERO,
             feet: [FootState::default(); 2],
             last_output: None,
         }
@@ -764,6 +937,11 @@ impl LegIkSolver {
     pub fn reset(&mut self) {
         self.last_at = None;
         self.correction = Vec3::ZERO;
+        self.transition = Vec3::ZERO;
+        self.last_root = RootBasis::empty(&self.config);
+        self.last_root_ankles = [Vec3::ZERO; 2];
+        self.last_root_slack = 0.0;
+        self.last_root_target = Vec3::ZERO;
         self.feet = [FootState::default(); 2];
         self.last_output = None;
     }
@@ -810,19 +988,20 @@ impl LegIkSolver {
         // A flexed torso is the least certain part of the chain: its horizontal
         // uncertainty widens the root-correction and lock-break limits and the
         // anchor-creep deadzone, so a bow neither breaks nor drags a planted foot.
-        let slack = cfg.torso_slack_gain
-            * TorsoFlexion::new(
-                input.chest_rotation,
-                input.spine_rotation,
-                input.neck_to_chest_m,
-                input.chest_to_hip_m,
-            )
-            .bow_horizontal_m;
+        let bow = TorsoFlexion::new(
+            input.chest_rotation,
+            input.spine_rotation,
+            input.neck_to_chest_m,
+            input.chest_to_hip_m,
+        )
+        .bow_horizontal_m;
+        let slack = cfg.torso_slack_gain * bow;
         let deadzone = cfg.anchor_deadzone_m + slack;
 
         // Step 1: release-offset decay, anchor capture / creep, unplant release.
         let prev_correction = self.correction;
         let mut unplanted = [false; 2];
+        let mut captured = [false; 2];
         for (s, foot) in self.feet.iter_mut().enumerate() {
             foot.release_offset *= release_keep;
             if foot.release_offset.length() < SNAP_M {
@@ -872,34 +1051,116 @@ impl LegIkSolver {
                 // Capture where the foot is currently shown. With no correction
                 // and no offset this is exactly the FK ankle (spec); otherwise it
                 // avoids a pop when a foot plants while the pelvis is corrected.
-                foot.anchor = Some(input.ankles[s] + prev_correction + foot.release_offset);
-                foot.release_offset = Vec3::ZERO;
+                if input.pinned[s] {
+                    // Captured where the ankle is shown: a pinned capture
+                    // starts fully pinned without a step.
+                    foot.anchor = Some(input.ankles[s] + prev_correction + foot.release_offset);
+                    foot.release_offset = Vec3::ZERO;
+                    foot.pin_weight = 1.0;
+                } else {
+                    // Unpinned (anchored through double support only): the
+                    // anchor is where the leg model has the foot, and the
+                    // ankle keeps showing the decaying release offset, so
+                    // neither the capture nor a later pin steps it.
+                    foot.anchor = Some(input.ankles[s] + prev_correction);
+                    foot.pin_weight = 0.0;
+                }
+                captured[s] = true;
             }
         }
 
-        // Step 2: root correction.
-        let mut sum = Vec3::ZERO;
-        let mut count = 0.0_f32;
-        for (s, foot) in self.feet.iter().enumerate() {
-            if let Some(anchor) = foot.anchor {
-                sum += anchor - input.ankles[s];
-                count += 1.0;
+        // Step 2: lock breaks, decided before the root target so that an anchor
+        // that breaks this frame does not move this frame's pelvis.
+        let lock_break = cfg.lock_break_m + slack;
+        let mut breaking = [false; 2];
+        // (i) Pair break. Both anchors are tied together by the measured leg
+        // geometry; when they disagree by more than the radius, one hypothesis
+        // is false. The head-down chain is the only third opinion: the foot
+        // farther from it is released (both on an exact tie). A heuristic
+        // arbiter, wrong when the torso-chain error happens to point at the
+        // truly stationary foot.
+        if let [Some(a0), Some(a1)] = self.feet.map(|foot| foot.anchor) {
+            let errors = [a0 - input.ankles[0], a1 - input.ankles[1]];
+            if (errors[0] - errors[1]).length() > cfg.anchor_pair_break_m + slack {
+                let (l0, l1) = (errors[0].length(), errors[1].length());
+                breaking = [l0 >= l1, l1 >= l0];
             }
         }
-        let root_max = cfg.root_max_m + slack;
-        let lock_break = cfg.lock_break_m + slack;
-        let target = if cfg.root_correction_enabled && count > 0.0 {
-            (sum / count * cfg.root_gain).clamp_length_max(root_max)
-        } else {
-            Vec3::ZERO
+        // (ii) Per-foot break, against the target the remaining anchors give
+        // (not the published correction, so a decaying transition offset never
+        // breaks a lock by itself). One pass: a survivor that only fails
+        // against the final target breaks next frame.
+        let root_cfg = RootBasis::empty(&cfg);
+        let used = |breaking: [bool; 2], feet: &[FootState; 2]| {
+            let anchors = feet.map(|foot| foot.anchor);
+            let keep = [!breaking[0], !breaking[1]];
+            let keep = if cfg.root_correction_enabled {
+                keep
+            } else {
+                [false; 2]
+            };
+            root_cfg.masked(anchors, keep)
         };
-        self.correction += (target - self.correction) * (1.0 - keep(dt, cfg.root_tau_secs));
-        if target == Vec3::ZERO && self.correction.length() < SNAP_M {
-            self.correction = Vec3::ZERO;
+        let (provisional, _, _) = used(breaking, &self.feet).target(input.ankles, slack);
+        for s in 0..2 {
+            if let Some(anchor) = self.feet[s].anchor.filter(|_| !breaking[s])
+                && (anchor - (input.ankles[s] + provisional)).length() > lock_break
+            {
+                breaking[s] = true;
+            }
         }
-        if !self.correction.is_finite() {
-            self.correction = Vec3::ZERO;
+
+        // Step 3: root correction from the surviving anchors. The pelvis
+        // follows the planted feet through the measured legs in the same
+        // frame. Only motion common to the feet anchored in both frames moves
+        // the published pelvis across a change of the anchor set or of the
+        // root configuration: with C those feet, under the previous
+        // configuration,
+        //   d ← d·keep + (T_M(now) − T_now) + (T_prev − T_M(prev)), M = C,
+        // and the published correction is T_now + d. With an unchanged set
+        // and configuration both brackets are exactly zero. When no foot
+        // continues, the feet the contact layer un-planted this frame stand in
+        // for C at their previous anchors: their last frame is the only
+        // evidence of where the pelvis is, so it stays continuous through this
+        // frame's FK motion and then decays. Feet released because their
+        // hypothesis was judged false (pair or per-foot break) never do.
+        let root = used(breaking, &self.feet);
+        let (root_target, root_max, root_limited) = root.target(input.ankles, slack);
+        let last = self.last_root;
+        let common = [0, 1].map(|s| root.anchors[s].is_some() && last.anchors[s].is_some());
+        let (motion, motion_anchors) = if common.contains(&true) {
+            (common, root.anchors)
+        } else {
+            (
+                [0, 1].map(|s| unplanted[s] && last.anchors[s].is_some()),
+                last.anchors,
+            )
+        };
+        let (common_now, _, _) = last
+            .masked(motion_anchors, motion)
+            .target(input.ankles, last.slack_gain * bow);
+        let (common_then, _, _) = last
+            .masked(last.anchors, motion)
+            .target(self.last_root_ankles, self.last_root_slack);
+        self.transition = self.transition * keep(dt, cfg.root_tau_secs)
+            + (common_now - root_target)
+            + (self.last_root_target - common_then);
+        if root_target == Vec3::ZERO && self.transition.length() < SNAP_M {
+            self.transition = Vec3::ZERO;
         }
+        self.correction = if self.transition == Vec3::ZERO {
+            root_target
+        } else {
+            root_target + self.transition
+        };
+        if !self.correction.is_finite() || !self.transition.is_finite() {
+            self.correction = Vec3::ZERO;
+            self.transition = Vec3::ZERO;
+        }
+        self.last_root = root;
+        self.last_root_ankles = input.ankles;
+        self.last_root_slack = slack;
+        self.last_root_target = root_target;
         let c = self.correction;
         let chest_fraction = chest_fraction(input.neck_to_chest_m, input.chest_to_hip_m);
 
@@ -911,12 +1172,14 @@ impl LegIkSolver {
             ankles: [Vec3::ZERO; 2],
             foot_rotations: [Quat::IDENTITY; 2],
             foot_locked: [false; 2],
+            anchored: [false; 2],
             lock_error_m: [0.0; 2],
             release_requests: [false; 2],
             root_correction: c.to_array(),
             flat_weight: [0.0; 2],
             lock_break_m: lock_break,
             root_max_m: root_max,
+            root_limited,
             status: LegIkStatus::Active,
         };
 
@@ -933,22 +1196,49 @@ impl LegIkSolver {
                 foot.release_offset = release_from_published(foot);
             }
 
-            // Step 3: foot lock.
+            // Step 4: foot lock, with the breaks decided in Step 2. The reported
+            // error is what the leg absorbs with the published correction.
             let mut target = rigid;
             if let Some(anchor) = foot.anchor {
-                let remaining = anchor - rigid;
-                let error = remaining.length();
-                out.lock_error_m[s] = error;
-                if error > lock_break {
+                out.lock_error_m[s] = (anchor - rigid).length();
+                if breaking[s] {
                     foot.anchor = None;
                     foot.broken = true;
+                    foot.pin_weight = 0.0;
                     if cfg.foot_lock_enabled {
                         foot.release_offset = release_from_published(foot);
                     }
-                } else if cfg.foot_lock_enabled {
-                    target = anchor;
-                    out.foot_locked[s] = true;
+                } else {
+                    out.anchored[s] = true;
+                    // The pin ramps on and off with `pinned`, so neither steps
+                    // the ankle.
+                    let pin = input.pinned[s];
+                    if !captured[s] {
+                        foot.pin_weight = if cfg.plant_ramp_secs <= 0.0 {
+                            if pin { 1.0 } else { 0.0 }
+                        } else if pin {
+                            (foot.pin_weight + dt / cfg.plant_ramp_secs).min(1.0)
+                        } else {
+                            (foot.pin_weight - dt / cfg.plant_ramp_secs).max(0.0)
+                        };
+                    }
+                    // Between what the ankle shows without the pin (the leg
+                    // model plus any decaying release offset) and the anchor.
+                    // Fully pinned the offset is irrelevant and is dropped.
+                    let w = foot.pin_weight;
+                    if cfg.foot_lock_enabled && w > 0.0 {
+                        target = if w >= 1.0 {
+                            foot.release_offset = Vec3::ZERO;
+                            anchor
+                        } else {
+                            let base = rigid + foot.release_offset;
+                            base + (anchor - base) * w
+                        };
+                        out.foot_locked[s] = true;
+                    }
                 }
+            } else {
+                foot.pin_weight = 0.0;
             }
             if foot.broken && input.planted[s] {
                 out.release_requests[s] = true;
@@ -999,9 +1289,10 @@ impl LegIkSolver {
             out.ankles[s] = ankle;
             foot.published_ankle = Some(ankle);
 
-            // Step 4: foot orientation.
+            // Step 5: foot orientation.
             let calf = input.calf_rotations[s].normalize();
-            let flat_planted = input.planted[s] && !foot.broken;
+            // The flat foot follows the pin, not the anchor.
+            let flat_planted = input.planted[s] && input.pinned[s] && !foot.broken;
             foot.plant_weight = if cfg.plant_ramp_secs <= 0.0 {
                 if flat_planted { 1.0 } else { 0.0 }
             } else {
@@ -1257,12 +1548,14 @@ fn passthrough(input: &LegIkInput) -> LegIkOutput {
         ankles: input.ankles,
         foot_rotations: [foot(0), foot(1)],
         foot_locked: [false; 2],
+        anchored: [false; 2],
         lock_error_m: [0.0; 2],
         release_requests: [false; 2],
         root_correction: [0.0; 3],
         flat_weight: [0.0; 2],
         lock_break_m: 0.0,
         root_max_m: 0.0,
+        root_limited: false,
         status: LegIkStatus::Disabled,
     }
 }
@@ -1276,12 +1569,14 @@ fn unavailable() -> LegIkOutput {
         ankles: [Vec3::ZERO; 2],
         foot_rotations: [Quat::IDENTITY; 2],
         foot_locked: [false; 2],
+        anchored: [false; 2],
         lock_error_m: [0.0; 2],
         release_requests: [false; 2],
         root_correction: [0.0; 3],
         flat_weight: [0.0; 2],
         lock_break_m: 0.0,
         root_max_m: 0.0,
+        root_limited: false,
         status: LegIkStatus::Unavailable,
     }
 }
