@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $bundle = Join-Path $root 'dist\ChadFBT'
-$required = @('target\x86_64-pc-windows-msvc\release\chadfbt.exe', 'driver\build\chadfbt-anchors.exe', 'driver\build\openvr_api.dll', 'driver\chadfbt\bin\win64\driver_chadfbt.dll', 'driver\PROTOCOL.md', 'driver\FIRMWARE-TIMING.md')
+$required = @('target\x86_64-pc-windows-msvc\release\chadfbt.exe', 'driver\build\chadfbt-anchors.exe', 'driver\build\openvr_api.dll', 'driver\chadfbt\bin\win64\driver_chadfbt.dll', 'driver\PROTOCOL.md', 'driver\FIRMWARE-TIMING.md', 'driver\chadfbt.vrmanifest')
 foreach ($file in $required) { if (-not (Test-Path -LiteralPath (Join-Path $root $file))) { throw "Missing $file. Run tools\build.ps1 first." } }
 $python = Get-Command python -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
 if (-not $python) { throw 'Python is required to collect third-party license notices (python was not found in PATH).' }
@@ -10,6 +10,8 @@ New-Item -ItemType Directory -Force $bundle | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'target\x86_64-pc-windows-msvc\release\chadfbt.exe') -Destination $bundle -Force
 Copy-Item -LiteralPath (Join-Path $root 'driver\build\chadfbt-anchors.exe') -Destination $bundle -Force
 Copy-Item -LiteralPath (Join-Path $root 'driver\build\openvr_api.dll') -Destination $bundle -Force
+# Next to chadfbt.exe: its binary path is relative to the manifest, and the helper registers it from its own folder.
+Copy-Item -LiteralPath (Join-Path $root 'driver\chadfbt.vrmanifest') -Destination $bundle -Force
 New-Item -ItemType Directory -Force (Join-Path $bundle 'driver') | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'driver\chadfbt') -Destination (Join-Path $bundle 'driver') -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $root 'driver\registration.ps1') -Destination (Join-Path $bundle 'driver') -Force

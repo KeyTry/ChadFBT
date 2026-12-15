@@ -1336,6 +1336,20 @@ impl ChadApp {
                         all_roles: has_elbows,
                     });
                 }
+                if ui
+                    .add_enabled(s.steamvr_connected && !calibration_active(s), egui::Button::new("Start with SteamVR"))
+                    .on_hover_text("Registers this ChadFBT folder with SteamVR (chadfbt-anchors.exe --register-startup) so SteamVR starts ChadFBT with itself. SteamVR must be running. It should then also appear under SteamVR Settings > Startup / Shutdown > Choose startup overlay apps. Register again if this folder moves. Experimental: not yet validated against SteamVR.")
+                    .clicked()
+                {
+                    self.handle.send(Command::SetSteamVrStartup(true));
+                }
+                if ui
+                    .add_enabled(s.steamvr_connected && !calibration_active(s), egui::Button::new("Do not start with SteamVR"))
+                    .on_hover_text("Turns the SteamVR startup entry off and removes this folder's registration (chadfbt-anchors.exe --unregister-startup). SteamVR must be running.")
+                    .clicked()
+                {
+                    self.handle.send(Command::SetSteamVrStartup(false));
+                }
             });
             if s.gesture_enabled{small(ui,"Double tap: heading recovery (stand neutral and still, head and torso facing together). Triple tap: calibrate by movement, or cancel a running calibration.");}
             if s.gesture_enabled && !s.gesture_status.is_empty(){small(ui,&format!("Last gesture: {}",s.gesture_status));}

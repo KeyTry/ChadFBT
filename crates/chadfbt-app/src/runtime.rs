@@ -811,10 +811,38 @@ fn spawn_anchor_helper() -> io::Result<Child> {
 /// Runs `chadfbt-anchors.exe --assign-core-roles` or `--assign-all-roles` on a
 /// short-lived background thread and returns a human-readable summary message.
 fn run_role_assignment(all_roles: bool) -> String {
+    run_helper_setup(
+        steamvr_role_assignment_flag(all_roles),
+        "SteamVR role assignment",
+        "SteamVR tracker roles updated.",
+    )
+}
+
+/// Helper flag that makes SteamVR start ChadFBT with itself, or stop doing so.
+fn steamvr_startup_flag(enable: bool) -> &'static str {
+    if enable {
+        "--register-startup"
+    } else {
+        "--unregister-startup"
+    }
+}
+
+/// Runs `chadfbt-anchors.exe --register-startup` or `--unregister-startup` on
+/// a short-lived background thread and returns a human-readable summary message.
+fn run_startup_registration(enable: bool) -> String {
+    run_helper_setup(
+        steamvr_startup_flag(enable),
+        "Start with SteamVR",
+        "SteamVR startup registration updated.",
+    )
+}
+
+/// Runs one of the helper's one-shot setup commands to completion: the last
+/// line it printed on success, its error output otherwise.
+fn run_helper_setup(flag: &str, label: &str, default_summary: &str) -> String {
     let Some(path) = anchor_helper_path() else {
-        return "SteamVR anchor helper is missing; cannot assign SteamVR tracker roles.".into();
+        return format!("SteamVR anchor helper is missing; cannot run {label} ({flag}).");
     };
-    let flag = steamvr_role_assignment_flag(all_roles);
     let mut command = ProcessCommand::new(&path);
     command
         .arg(flag)
@@ -832,8 +860,8 @@ fn run_role_assignment(all_roles: bool) -> String {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
             if output.status.success() {
-                let summary = stdout.lines().last().unwrap_or("SteamVR tracker roles updated.");
-                format!("SteamVR role assignment ({flag}): {summary}")
+                let summary = stdout.lines().last().unwrap_or(default_summary);
+                format!("{label} ({flag}): {summary}")
             } else {
                 let detail = if !stderr.is_empty() {
                     stderr
@@ -842,10 +870,10 @@ fn run_role_assignment(all_roles: bool) -> String {
                 } else {
                     output.status.to_string()
                 };
-                format!("SteamVR role assignment ({flag}) failed: {detail}")
+                format!("{label} ({flag}) failed: {detail}")
             }
         }
-        Err(error) => format!("Cannot run SteamVR role assignment ({flag}): {error}"),
+        Err(error) => format!("Cannot run {label} ({flag}): {error}"),
     }
 }
 
@@ -2766,7 +2794,7 @@ impl Worker {
             }
             Command::AssignSteamVrRoles { all_roles } => {
                 if self.role_assign_rx.is_some() {
-                    self.message("SteamVR role assignment is already running.");
+                    self.message("Another SteamVR setup command is still running.");
                 } else {
                     let (tx, rx) = mpsc::channel();
                     let spawned = thread::Builder::new()
@@ -2777,6 +2805,25 @@ impl Worker {
                     match spawned {
                         Ok(_) => self.role_assign_rx = Some(rx),
                         Err(e) => self.message(format!("Cannot run SteamVR role assignment: {e}")),
+                    }
+                }
+            }
+            Command::SetSteamVrStartup(enable) => {
+                // Shares the role-assignment slot: one helper setup command at a time.
+                if self.role_assign_rx.is_some() {
+                    self.message("Another SteamVR setup command is still running.");
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    let spawned = thread::Builder::new()
+                        .name("chadfbt-startup-registration".into())
+                        .spawn(move || {
+                            let _ = tx.send(run_startup_registration(enable));
+                        });
+                    match spawned {
+                        Ok(_) => self.role_assign_rx = Some(rx),
+                        Err(e) => {
+                            self.message(format!("Cannot run SteamVR startup registration: {e}"))
+                        }
                     }
                 }
             }
@@ -5237,6 +5284,23 @@ mod tracking_space_tests {
         })
         .unwrap();
         assert!(load_saved_settings(&payload).is_err());
+    }
+
+    #[test]
+    fn steamvr_startup_flag_and_manifest_agree_with_the_helper() {
+        assert_eq!(steamvr_startup_flag(true), "--register-startup");
+        assert_eq!(steamvr_startup_flag(false), "--unregister-startup");
+        // The manifest SteamVR reads: one overlay-declared application (the
+        // only kind SteamVR auto-launches) that starts the app next to it.
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../../../driver/chadfbt.vrmanifest")).unwrap();
+        let apps = manifest["applications"].as_array().unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0]["app_key"], "chadfbt.app");
+        assert_eq!(apps[0]["launch_type"], "binary");
+        assert_eq!(apps[0]["binary_path_windows"], "chadfbt.exe");
+        assert_eq!(apps[0]["is_dashboard_overlay"], true);
+        assert!(apps[0].get("arguments").is_none());
     }
 
     #[test]

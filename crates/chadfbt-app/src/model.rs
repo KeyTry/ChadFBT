@@ -403,6 +403,10 @@ pub enum Command {
     AssignSteamVrRoles {
         all_roles: bool,
     },
+    /// Run `chadfbt-anchors.exe --register-startup` or `--unregister-startup`
+    /// in the background so SteamVR starts ChadFBT with itself, or stops
+    /// doing so.
+    SetSteamVrStartup(bool),
     Shutdown,
 }
 

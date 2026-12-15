@@ -5,10 +5,12 @@
 #include "openvr.h"
 #include "wire.h"
 #include "tracker_roles.h"
+#include "startup_app.h"
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <timeapi.h>
 #pragma comment(lib,"winmm.lib")
@@ -145,12 +147,87 @@ static int assign_roles(vr::IVRSettings& settings,const std::array<chadfbt::Trac
  if(verified!=results.size())std::fprintf(stderr,"Role writes are independent; successful writes remain applied. Review the failures before retrying.\n");
  return verified==results.size()?0:1;
 }
+// Full UTF-8 path of chadfbt.vrmanifest next to this helper, or empty when the
+// file is absent (a development build: only the packaged bundle ships it).
+static std::string startup_manifest_path() {
+ wchar_t module[32768];
+ const DWORD length=GetModuleFileNameW(nullptr,module,static_cast<DWORD>(std::size(module)));
+ if(length==0||length>=std::size(module))return {};
+ std::wstring path(module,length);
+ const auto slash=path.find_last_of(L"\\/");
+ if(slash==std::wstring::npos)return {};
+ path.resize(slash+1);
+ for(const char* c=chadfbt::startup_manifest_name;*c;++c)path.push_back(static_cast<wchar_t>(*c));
+ const DWORD attributes=GetFileAttributesW(path.c_str());
+ if(attributes==INVALID_FILE_ATTRIBUTES||(attributes&FILE_ATTRIBUTE_DIRECTORY))return {};
+ const int bytes=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path.c_str(),static_cast<int>(path.size()),nullptr,0,nullptr,nullptr);
+ if(bytes<=0)return {};
+ std::string utf8(static_cast<std::size_t>(bytes),'\0');
+ WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path.c_str(),static_cast<int>(path.size()),utf8.data(),bytes,nullptr,nullptr);
+ return utf8;
+}
+enum class StartupAction {Status,Register,Unregister};
+// Every outcome is the state SteamVR reads back, not what the writes returned.
+static int startup_app(vr::IVRApplications& apps,StartupAction action) {
+ if(action==StartupAction::Status){
+  const auto state=chadfbt::startup_app_status(apps);
+  std::printf("ChadFBT is %s with SteamVR; start with SteamVR is %s.\n",state.installed?"registered":"not registered",state.autolaunch?"on":"off");
+  return 0;
+ }
+ const std::string manifest=startup_manifest_path();
+ if(manifest.empty() && action==StartupAction::Unregister){
+  // No manifest here to remove, but the flag can still be turned off.
+  const auto state=chadfbt::unregister_startup_app(apps,nullptr);
+  if(state.autolaunch||state.autolaunch_error!=vr::VRApplicationError_None){
+   std::fprintf(stderr,"SteamVR did not turn start with SteamVR off for ChadFBT: auto-launch=%s (%d)\n",
+       apps.GetApplicationsErrorNameFromEnum(state.autolaunch_error),static_cast<int>(state.autolaunch_error));
+   return 1;
+  }
+  std::printf(state.installed
+      ?"Start with SteamVR is off. No manifest was found next to the helper, so the existing registration was left in place.\n"
+      :"ChadFBT is not registered with SteamVR.\n");
+  return 0;
+ }
+ if(manifest.empty()){
+  std::fprintf(stderr,"%s was not found next to the helper; use the packaged ChadFBT folder (tools\\package.ps1).\n",chadfbt::startup_manifest_name);
+  return 1;
+ }
+ if(action==StartupAction::Register){
+  const auto state=chadfbt::register_startup_app(apps,manifest.c_str());
+  if(state.manifest_error==vr::VRApplicationError_None && state.autolaunch_error==vr::VRApplicationError_None && state.installed && state.autolaunch){
+   std::printf(state.replaced_other_folder
+       ?"SteamVR accepted the startup registration for this folder, replacing one from another folder.\n"
+       :"SteamVR accepted the startup registration for this folder.\n");
+   return 0;
+  }
+  std::fprintf(stderr,"SteamVR did not accept the startup registration: manifest=%s (%d), auto-launch=%s (%d), registered=%s, start with SteamVR=%s\n",
+      apps.GetApplicationsErrorNameFromEnum(state.manifest_error),static_cast<int>(state.manifest_error),
+      apps.GetApplicationsErrorNameFromEnum(state.autolaunch_error),static_cast<int>(state.autolaunch_error),
+      state.installed?"yes":"no",state.autolaunch?"on":"off");
+  return 1;
+ }
+ const auto state=chadfbt::unregister_startup_app(apps,manifest.c_str());
+ if(state.autolaunch||state.autolaunch_error!=vr::VRApplicationError_None){
+  std::fprintf(stderr,"SteamVR did not turn start with SteamVR off for ChadFBT: manifest=%s (%d), auto-launch=%s (%d)\n",
+      apps.GetApplicationsErrorNameFromEnum(state.manifest_error),static_cast<int>(state.manifest_error),
+      apps.GetApplicationsErrorNameFromEnum(state.autolaunch_error),static_cast<int>(state.autolaunch_error));
+  return 1;
+ }
+ std::printf(state.installed
+     ?"Start with SteamVR is off. ChadFBT is still registered with SteamVR from another folder.\n"
+     :"Start with SteamVR is off and this folder's registration was removed.\n");
+ return 0;
+}
 int main(int argc,char** argv){
  const bool inspect_only=argc==2 && std::strcmp(argv[1],"--inspect")==0;
  const bool assign_core=argc==2 && std::strcmp(argv[1],"--assign-core-roles")==0;
  const bool assign_all=argc==2 && std::strcmp(argv[1],"--assign-all-roles")==0;
- if(argc>1 && !inspect_only && !assign_core && !assign_all){
-  std::fprintf(stderr,"Usage: chadfbt-anchors.exe [--inspect | --assign-core-roles | --assign-all-roles]\n");
+ const bool startup_status=argc==2 && std::strcmp(argv[1],"--startup-status")==0;
+ const bool startup_register=argc==2 && std::strcmp(argv[1],"--register-startup")==0;
+ const bool startup_unregister=argc==2 && std::strcmp(argv[1],"--unregister-startup")==0;
+ const bool startup_any=startup_status||startup_register||startup_unregister;
+ if(argc>1 && !inspect_only && !assign_core && !assign_all && !startup_any){
+  std::fprintf(stderr,"Usage: chadfbt-anchors.exe [--inspect | --assign-core-roles | --assign-all-roles | --startup-status | --register-startup | --unregister-startup]\n");
   return 2;
  }
  SetConsoleCtrlHandler(signal_handler,TRUE);
@@ -178,6 +255,12 @@ int main(int argc,char** argv){
   auto settings=(vr::IVRSettings*)get(vr::IVRSettings_Version,&error);
   if(!settings||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR settings unavailable: %d\n",error);shutdown();FreeLibrary(dll);return 1;}
   int result=assign_all ? assign_roles(*settings,chadfbt::all_tracker_roles,"all") : assign_roles(*settings,chadfbt::core_tracker_roles,"core");
+  shutdown();FreeLibrary(dll);return result;
+ }
+ if(startup_any){
+  auto apps=(vr::IVRApplications*)get(vr::IVRApplications_Version,&error);
+  if(!apps||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR applications interface unavailable: %d\n",error);shutdown();FreeLibrary(dll);return 1;}
+  int result=startup_app(*apps,startup_register?StartupAction::Register:startup_unregister?StartupAction::Unregister:StartupAction::Status);
   shutdown();FreeLibrary(dll);return result;
  }
  WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w)){shutdown();FreeLibrary(dll);return 1;}

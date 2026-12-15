@@ -1,0 +1,17 @@
+{
+	"source": "builtin",
+	"applications": [
+		{
+			"app_key": "chadfbt.app",
+			"launch_type": "binary",
+			"binary_path_windows": "chadfbt.exe",
+			"is_dashboard_overlay": true,
+			"strings": {
+				"en_us": {
+					"name": "ChadFBT",
+					"description": "Full-body tracking from Wi-Fi IMU trackers. Draws no overlay; registered this way so SteamVR can start it."
+				}
+			}
+		}
+	]
+}
