@@ -155,14 +155,22 @@ int main(int argc,char** argv){
  }
  SetConsoleCtrlHandler(signal_handler,TRUE);
  if(!steamvr_running()){std::fprintf(stderr,"SteamVR is not running; start SteamVR before the anchor helper.\n");return 1;}
- HMODULE dll=LoadLibraryExW(L"openvr_api.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+ // Search the helper's own directory first, never the working directory or PATH.
+ // System32 must stay on the search path: with the application directory alone
+ // openvr_api.dll cannot resolve the user profile folder and VR_Init fails with
+ // VRInitError_Init_PathRegistryNotFound (110) although SteamVR is running.
+ HMODULE dll=LoadLibraryExW(L"openvr_api.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
  if(!dll) dll=LoadLibraryW(L"openvr_api.dll");
  if(!dll){std::fprintf(stderr,"openvr_api.dll not found next to helper\n");return 1;}
  using InitFn=uint32_t(__cdecl*)(vr::EVRInitError*,vr::EVRApplicationType,const char*); using GetFn=void*(__cdecl*)(const char*,vr::EVRInitError*); using ShutdownFn=void(__cdecl*)();
  auto init=(InitFn)GetProcAddress(dll,"VR_InitInternal2");auto get=(GetFn)GetProcAddress(dll,"VR_GetGenericInterface");auto shutdown=(ShutdownFn)GetProcAddress(dll,"VR_ShutdownInternal");
  if(!init||!get||!shutdown){std::fprintf(stderr,"Invalid OpenVR runtime library\n");FreeLibrary(dll);return 1;}
  vr::EVRInitError error=vr::VRInitError_None;init(&error,vr::VRApplication_Background,nullptr);
- if(error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR initialization failed: %d\n",error);FreeLibrary(dll);return 1;}
+ if(error!=vr::VRInitError_None){
+  // Installation errors do not clear up by retrying; word them differently from
+  // the transient ones (SteamVR starting or shutting down) so the app reports them.
+  const bool installation=error==vr::VRInitError_Init_InstallationNotFound||error==vr::VRInitError_Init_InstallationCorrupt||error==vr::VRInitError_Init_VRClientDLLNotFound||error==vr::VRInitError_Init_PathRegistryNotFound;
+  std::fprintf(stderr,installation?"OpenVR runtime could not be loaded: %d\n":"OpenVR initialization failed: %d\n",error);FreeLibrary(dll);return 1;}
  auto sys=(vr::IVRSystem*)get(vr::IVRSystem_Version,&error);
  if(!sys||error!=vr::VRInitError_None){std::fprintf(stderr,"OpenVR system unavailable: %d\n",error);shutdown();FreeLibrary(dll);return 1;}
  if(inspect_only){int result=inspect(sys);shutdown();FreeLibrary(dll);return result;}

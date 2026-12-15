@@ -191,11 +191,7 @@ fn data_dir() -> PathBuf {
 }
 
 fn role_name(role: Role) -> String {
-    serde_json::to_value(role)
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .to_owned()
+    role_id(role).to_owned()
 }
 fn role_value(name: &str) -> Option<Role> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
@@ -471,18 +467,81 @@ const MOTION_FIRST_HINT_SECS: f64 = 8.0;
 const MOTION_HINT_INTERVAL_SECS: f64 = 5.0;
 
 fn core_role_label(role: Role) -> &'static str {
-    match role {
-        Role::Chest => "Chest",
-        Role::Hip => "Hip",
-        Role::LeftThigh => "Left thigh",
-        Role::RightThigh => "Right thigh",
-        Role::LeftCalf => "Left calf",
-        Role::RightCalf => "Right calf",
-        Role::LeftFoot => "Left foot",
-        Role::RightFoot => "Right foot",
-        Role::LeftUpperArm => "Left upper arm",
-        Role::RightUpperArm => "Right upper arm",
+    role_label(role)
+}
+
+/// Once the six required trackers allow a neutral capture, it waits at most
+/// this long for assigned optional trackers (feet, upper arms) that are still
+/// moving, stale or silent, then captures without them. Arms and feet settle
+/// later than the torso and legs; without the wait they were left out of the
+/// capture, and so of the whole calibration, on the first stable instant.
+const NEUTRAL_OPTIONAL_GRACE_SECS: f64 = 2.0;
+/// The optional wait never runs into the request's fixed deadline: this much
+/// time is always kept for the capture itself.
+const NEUTRAL_OPTIONAL_DEADLINE_RESERVE_SECS: f64 = 0.5;
+
+/// Whether a capture the core trackers already allow keeps waiting for
+/// optional trackers. `since` is when the core trackers first allowed it.
+fn optional_grace_holds(since: f64, now: f64, deadline_room: bool) -> bool {
+    deadline_room
+        && since.is_finite()
+        && now.is_finite()
+        && now >= since
+        && now - since < NEUTRAL_OPTIONAL_GRACE_SECS
+}
+
+/// The core's reason with the role's debug name replaced by its label.
+fn optional_reason(role: Role, reason: &str) -> String {
+    reason.replace(&format!("{role:?}"), core_role_label(role))
+}
+
+fn optional_neutral_views(entries: &[(Role, String)]) -> Vec<OptionalNeutralView> {
+    entries
+        .iter()
+        .map(|(role, reason)| OptionalNeutralView {
+            role: role_name(*role),
+            reason: optional_reason(*role, reason),
+        })
+        .collect()
+}
+
+/// Waiting text while optional trackers hold up a ready neutral capture.
+fn optional_wait_message(blockers: &[(Role, String)]) -> String {
+    let names: Vec<&str> = blockers
+        .iter()
+        .map(|(role, _)| core_role_label(*role))
+        .collect();
+    format!(
+        "Waiting for {} to hold still (optional; captured without {} shortly)",
+        names.join(" and "),
+        if names.len() == 1 { "it" } else { "them" }
+    )
+}
+
+/// What a neutral capture left out, why, and what that means for tracking.
+fn optional_skipped_message(skipped: &[(Role, String)]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
     }
+    let parts: Vec<String> = skipped
+        .iter()
+        .map(|(role, reason)| {
+            let consequence = if matches!(role, Role::LeftFoot | Role::RightFoot) {
+                "foot inferred from the shin"
+            } else {
+                "no elbow tracker"
+            };
+            format!(
+                "{} ({}; {consequence})",
+                core_role_label(*role),
+                optional_reason(*role, reason)
+            )
+        })
+        .collect();
+    Some(format!(
+        "Optional trackers not calibrated this time: {}. Hold still at neutral and recalibrate to include them.",
+        parts.join(", ")
+    ))
 }
 
 /// Each blocking segment's own first blocker, in plain role names, plus any
@@ -1275,6 +1334,10 @@ struct Worker {
     motion_reference_note: String,
     /// Optional (foot, upper-arm) outcomes of the last committed movement result.
     motion_optional: Vec<(Role, voice_prompts::OptionalResult, String)>,
+    /// (request id, time) the core trackers first allowed the current neutral
+    /// capture while an optional tracker was not ready (see
+    /// `NEUTRAL_OPTIONAL_GRACE_SECS`).
+    optional_grace: Option<(u64, f64)>,
 }
 
 impl Worker {
@@ -1453,6 +1516,7 @@ impl Worker {
             motion_status_at: None,
             motion_reference_note: String::new(),
             motion_optional: Vec::new(),
+            optional_grace: None,
         }
     }
 
@@ -2298,6 +2362,38 @@ impl Worker {
                         .ok()
                         .map(|config| (height, config))
                 });
+                // Live pacing only: the capture instant is what gets recorded
+                // (`Record::Calibrate`), so replay reproduces it unchanged.
+                let blockers = self.core.neutral_optional_blockers(now);
+                if !blockers.is_empty()
+                    && self
+                        .core
+                        .neutral_capture_ready(
+                            now,
+                            &self.anchors,
+                            preview,
+                            adopted.as_ref().map(|(_, config)| config),
+                        )
+                        .is_ok()
+                {
+                    let request_id = self.calibration_request.view(now).request_id;
+                    let since = match self.optional_grace {
+                        Some((id, since)) if id == request_id => since,
+                        _ => {
+                            self.optional_grace = Some((request_id, now));
+                            now
+                        }
+                    };
+                    let deadline_room = self
+                        .calibration_request
+                        .within_deadline(now, NEUTRAL_OPTIONAL_DEADLINE_RESERVE_SECS);
+                    if optional_grace_holds(since, now, deadline_room) {
+                        self.calibration_request
+                            .attempt_result(now, Err(optional_wait_message(&blockers)));
+                        self.calibration_audio_tick(now);
+                        return;
+                    }
+                }
                 match adopted {
                     Some((height, config)) => {
                         adopted_height = Some((configured, height));
@@ -2352,7 +2448,12 @@ impl Worker {
                     self.write_record(&Record::Calibrate {
                         at: now,
                         preview: self.request_preview,
-                    })
+                    });
+                    if let Some(text) =
+                        optional_skipped_message(self.core.neutral_skipped_optional())
+                    {
+                        self.message(text);
+                    }
                 }
                 CalibrationRequestKind::ForwardPose => {
                     self.write_record(&Record::ForwardCalibrate { at: now })
@@ -3383,6 +3484,10 @@ impl Worker {
             ),
             calibration_forward: self.core.calibration_forward(),
             direction_calibrated: self.core.direction_calibrated(),
+            neutral_optional_blockers: optional_neutral_views(
+                &self.core.neutral_optional_blockers(now),
+            ),
+            neutral_optional_skipped: optional_neutral_views(self.core.neutral_skipped_optional()),
             manual_mounts: self
                 .core
                 .manual_mount_adjustments()
@@ -4757,6 +4862,82 @@ mod tracking_space_tests {
             helper_exit(false, "exit code: 1", "openvr_api.dll not found next to helper"),
             HelperExit::Failed(text) if text.contains("openvr_api.dll")
         ));
+    }
+
+    #[test]
+    fn optional_grace_waits_briefly_and_never_past_the_deadline() {
+        // Core ready at t=10 with an optional tracker still moving.
+        assert!(optional_grace_holds(10.0, 10.0, true));
+        assert!(optional_grace_holds(
+            10.0,
+            10.0 + NEUTRAL_OPTIONAL_GRACE_SECS - 0.1,
+            true
+        ));
+        // Grace over: capture without the optional tracker.
+        assert!(!optional_grace_holds(
+            10.0,
+            10.0 + NEUTRAL_OPTIONAL_GRACE_SECS,
+            true
+        ));
+        // No room before the fixed deadline: capture now.
+        assert!(!optional_grace_holds(10.0, 10.5, false));
+        // A clock that went backwards or is not finite never holds a capture.
+        assert!(!optional_grace_holds(10.0, 9.0, true));
+        assert!(!optional_grace_holds(f64::NAN, 10.0, true));
+        assert!(!optional_grace_holds(10.0, f64::INFINITY, true));
+    }
+
+    #[test]
+    fn optional_neutral_messages_name_tracker_reason_and_consequence() {
+        assert_eq!(optional_skipped_message(&[]), None);
+        let skipped = vec![
+            (Role::LeftFoot, "LeftFoot data is stale".to_owned()),
+            (Role::RightUpperArm, "RightUpperArm is moving".to_owned()),
+        ];
+        let text = optional_skipped_message(&skipped).unwrap();
+        assert!(
+            text.contains("Left foot (Left foot data is stale; foot inferred from the shin)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Right upper arm (Right upper arm is moving; no elbow tracker)"),
+            "{text}"
+        );
+        assert!(text.contains("recalibrate"), "{text}");
+        assert_eq!(
+            optional_wait_message(&skipped[1..]),
+            "Waiting for Right upper arm to hold still (optional; captured without it shortly)"
+        );
+        assert!(optional_wait_message(&skipped).contains("Left foot and Right upper arm"));
+        let views = optional_neutral_views(&skipped);
+        assert_eq!(views[0].role, "left_foot");
+        assert_eq!(views[1].reason, "Right upper arm is moving");
+    }
+
+    #[test]
+    fn helper_exit_reports_runtime_load_failures_but_not_transient_ones() {
+        // SteamVR starting, stopping or absent: retried quietly.
+        for stderr in [
+            "SteamVR is not running; start SteamVR before the anchor helper.",
+            "OpenVR initialization failed: 121",
+            "OpenVR system unavailable: 105",
+            "",
+        ] {
+            assert_eq!(
+                helper_exit(false, "exit code: 1", stderr),
+                HelperExit::Routine
+            );
+        }
+        // The OpenVR runtime cannot be loaded at all: retrying never helps.
+        let outcome = helper_exit(
+            false,
+            "exit code: 1",
+            "OpenVR runtime could not be loaded: 110",
+        );
+        assert!(
+            matches!(&outcome, HelperExit::Failed(text) if text.contains("could not be loaded")),
+            "{outcome:?}"
+        );
     }
 
     #[test]

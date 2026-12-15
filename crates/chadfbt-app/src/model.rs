@@ -8,7 +8,11 @@ use std::{
     },
     time::Instant,
 };
+use tracking_core::{Role, motion_calibration::OPTIONAL_ROLES};
 
+/// Profile/UI id and display label of every body role, in [`Role::ALL`] order.
+/// The ids are the roles' serde names (checked by a test), so this table is
+/// the single role <-> string mapping of the app.
 pub const ROLES: &[(&str, &str)] = &[
     ("chest", "Chest"),
     ("hip", "Hip"),
@@ -21,6 +25,28 @@ pub const ROLES: &[(&str, &str)] = &[
     ("left_upper_arm", "Left upper arm"),
     ("right_upper_arm", "Right upper arm"),
 ];
+
+/// Profile/UI id of a body role (see [`ROLES`]).
+pub fn role_id(role: Role) -> &'static str {
+    ROLES[role.index()].0
+}
+
+/// Display label of a body role (see [`ROLES`]).
+pub fn role_label(role: Role) -> &'static str {
+    ROLES[role.index()].1
+}
+
+/// Whether a role id names one of the optional (foot, upper-arm) roles.
+pub fn optional_role_id(id: &str) -> bool {
+    OPTIONAL_ROLES.iter().any(|role| role_id(*role) == id)
+}
+
+/// An assigned optional tracker a neutral capture leaves out, and why.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OptionalNeutralView {
+    pub role: String,
+    pub reason: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TrackerView {
@@ -213,6 +239,13 @@ pub struct Snapshot {
     pub direction_calibrated: bool,
     #[serde(default)]
     pub manual_mounts: Vec<ManualMountView>,
+    /// Assigned optional trackers a neutral capture would leave out right now
+    /// (moving, stale or silent). They never block the six required trackers.
+    #[serde(default)]
+    pub neutral_optional_blockers: Vec<OptionalNeutralView>,
+    /// Assigned optional trackers the last neutral capture left out.
+    #[serde(default)]
+    pub neutral_optional_skipped: Vec<OptionalNeutralView>,
     #[serde(default)]
     pub manual_mount_message: String,
     #[serde(default)]
@@ -456,6 +489,21 @@ impl AppHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn role_table_matches_the_core_role_names() {
+        assert_eq!(ROLES.len(), Role::ALL.len());
+        for role in Role::ALL {
+            let serde_name = serde_json::to_value(role).unwrap();
+            assert_eq!(serde_name.as_str(), Some(role_id(role)), "{role:?}");
+            assert!(!role_label(role).is_empty());
+            assert_eq!(
+                optional_role_id(role_id(role)),
+                !Role::CORE.contains(&role),
+                "{role:?}"
+            );
+        }
+        assert!(!optional_role_id("not_a_role"));
+    }
     #[test]
     fn worker_health_reports_stop_reason_and_running() {
         let health = WorkerHealth::default();

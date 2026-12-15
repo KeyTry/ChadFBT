@@ -940,6 +940,8 @@ pub struct TrackingCore {
     direction_session_valid: bool,
     reference_heading: Option<f32>,
     neutral_reference: Option<NeutralReference>,
+    /// Assigned optional roles the last neutral capture left out, with reasons.
+    neutral_skipped_optional: Vec<(Role, String)>,
     manual_mounts: BTreeMap<Role, manual_mounting::ManualMountState>,
     calibrated: bool,
     preview_calibration: bool,
@@ -1080,6 +1082,7 @@ impl TrackingCore {
             direction_session_valid: false,
             reference_heading: None,
             neutral_reference: None,
+            neutral_skipped_optional: Vec::new(),
             manual_mounts: BTreeMap::new(),
             calibrated: false,
             preview_calibration: false,
@@ -1309,6 +1312,7 @@ impl TrackingCore {
             self.preview_motion.reset();
             self.stationary_hold.reset();
             self.neutral_reference = None;
+            self.neutral_skipped_optional.clear();
             self.motion = None;
             self.manual_mounts.clear();
             self.recovery = RecoveryState::Idle;
@@ -1630,6 +1634,7 @@ impl TrackingCore {
         self.direction_session_valid = false;
         self.reference_heading = None;
         self.neutral_reference = None;
+        self.neutral_skipped_optional.clear();
         self.motion = None;
         self.manual_mounts.clear();
         self.calibrated = false;
@@ -1643,6 +1648,63 @@ impl TrackingCore {
         self.calibration_reason = Some("Neutral session calibration is required".into());
         self.calibration_used_firmware_hold = false;
         self.floor_mismatch_m = None;
+    }
+
+    /// Whether a neutral capture at `now` would include this assigned optional
+    /// (foot or upper-arm) role: `Ok(used_firmware_hold)`, or the reason it
+    /// would be left out. The single rule shared by the capture itself and by
+    /// [`Self::neutral_optional_blockers`].
+    fn neutral_optional_check(&self, role: Role, id: &str, now: f64) -> Result<bool, String> {
+        let Some(state) = self.samples.get(id) else {
+            return Err(format!("{role:?} has sent no orientation yet"));
+        };
+        self.stable_sensor(role, state, now)
+            .map_err(|error| error.0)
+    }
+
+    /// Whether a neutral capture at `now` would pass its gate for the six core
+    /// roles, under `config` when given (as [`Self::calibrate_neutral_with_config`]
+    /// would adopt it). Changes no state; the capture itself re-checks.
+    pub fn neutral_capture_ready(
+        &mut self,
+        now: f64,
+        anchors: &Anchors,
+        preview: bool,
+        config: Option<&TrackingConfig>,
+    ) -> Result<(), CoreError> {
+        let preview_anchors = Anchors::default();
+        let anchors = if preview { &preview_anchors } else { anchors };
+        let Some(config) = config else {
+            return self
+                .neutral_gate(now, anchors, preview, GatePurpose::Calibration)
+                .map(|_| ());
+        };
+        config.validate()?;
+        let previous = std::mem::replace(&mut self.config, config.clone());
+        let gate = self.neutral_gate(now, anchors, preview, GatePurpose::Calibration);
+        self.config = previous;
+        gate.map(|_| ())
+    }
+
+    /// Assigned optional roles a neutral capture at `now` would leave out, with
+    /// the reason. They never block the six core roles; a role left out stays
+    /// uncalibrated until the next neutral capture.
+    pub fn neutral_optional_blockers(&self, now: f64) -> Vec<(Role, String)> {
+        self.assignments
+            .iter()
+            .filter(|(role, _)| !Role::CORE.contains(role))
+            .filter_map(|(role, id)| {
+                self.neutral_optional_check(*role, id, now)
+                    .err()
+                    .map(|reason| (*role, reason))
+            })
+            .collect()
+    }
+
+    /// Assigned optional roles the last neutral capture left out, with the
+    /// reason. Empty before any capture and after the calibration is cleared.
+    pub fn neutral_skipped_optional(&self) -> &[(Role, String)] {
+        &self.neutral_skipped_optional
     }
 
     /// Calling this asserts that the user is in the instructed neutral pose.
@@ -1717,18 +1779,22 @@ impl TrackingCore {
         let mut mounting = BTreeMap::new();
         let mut heading_alignment = BTreeMap::new();
         let mut neutral_orientations = BTreeMap::new();
+        let mut skipped_optional = Vec::new();
         for (role, id) in &self.assignments {
+            if !Role::CORE.contains(role) {
+                // Optional unsolved roles must not block the six-sensor setup.
+                // Capture them only with valid stability, and record why not.
+                match self.neutral_optional_check(*role, id, now) {
+                    Ok(used_hold) => used_firmware_hold |= used_hold,
+                    Err(reason) => {
+                        skipped_optional.push((*role, reason));
+                        continue;
+                    }
+                }
+            }
             let Some(state) = self.samples.get(id) else {
                 continue;
             };
-            if !Role::CORE.contains(role) {
-                // Optional unsolved roles must not block the six-sensor setup.
-                // Capture them for the manual editor only with valid stability.
-                match self.stable_sensor(*role, state, now) {
-                    Ok(used_hold) => used_firmware_hold |= used_hold,
-                    Err(_) => continue,
-                }
-            }
             let start = now - self.config.stable_window_secs;
             // Only actual packet observations participate in averaging. If a
             // held interval contains no new packets, use the original quaternion
@@ -1762,6 +1828,7 @@ impl TrackingCore {
             neutral_orientations.insert(*role, (id.clone(), average));
         }
         self.mounting = mounting;
+        self.neutral_skipped_optional = skipped_optional;
         self.preview_motion.reset();
         self.stationary_hold.reset();
         self.reset_stance_layers();
@@ -2217,6 +2284,7 @@ impl TrackingCore {
         self.heading_alignment.clear();
         self.reference_heading = None;
         self.neutral_reference = None;
+        self.neutral_skipped_optional.clear();
         self.motion = None;
         self.manual_mounts.clear();
         self.config.anthropometrics = profile.anthropometrics;

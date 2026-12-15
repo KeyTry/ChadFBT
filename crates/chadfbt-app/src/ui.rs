@@ -5,7 +5,7 @@ use crate::{
     identification,
     model::{
         AppHandle, CalibrationMethod, CalibrationRequestKind, Command, EstimatorSettings, ROLES,
-        Snapshot, TrackerView, WorkerStatus,
+        Snapshot, TrackerView, WorkerStatus, optional_role_id, role_id, role_label,
     },
     output_mode::{OutputMode, OutputSink},
     voice_prompts,
@@ -18,7 +18,7 @@ use std::{
 };
 use tracking_core::Role;
 use tracking_core::motion_calibration::{
-    MotionCalibrationStatus, MotionGate, MotionReference, MotionWarningKind,
+    MotionCalibrationStatus, MotionGate, MotionReference, MotionWarningKind, OPTIONAL_ROLES,
 };
 use tray_icon::{
     TrayIcon, TrayIconBuilder, TrayIconEvent,
@@ -73,6 +73,8 @@ struct ChadApp {
     tray_error: Option<String>,
     neutral_asserted: bool,
     identification_clock: Instant,
+    /// Open/closed state of the four numbered Setup steps (session only).
+    setup_steps: [StepState; 4],
     identification_role: String,
     identification_session: Option<identification::Session>,
     identification_notice: Option<String>,
@@ -155,6 +157,7 @@ impl ChadApp {
             tray_error,
             neutral_asserted: false,
             identification_clock: Instant::now(),
+            setup_steps: Default::default(),
             identification_role: "chest".to_owned(),
             identification_session: None,
             identification_notice: None,
@@ -251,7 +254,23 @@ impl ChadApp {
     }
 
     fn setup(&mut self, ui: &mut egui::Ui, s: &Snapshot) {
-        section(ui, "01", "Connect your trackers", |ui| {
+        // While trackers are still appearing after launch, a step that turns
+        // out complete collapses; later it keeps the state it settled in.
+        let settling = self.identification_clock.elapsed().as_secs_f64() < SETUP_SETTLING_SECS;
+        let summaries = [
+            connect_step_summary(s),
+            assign_step_summary(s),
+            height_step_summary(s),
+            calibrate_step_summary(s),
+        ];
+        // Each step's summary with whether it is shown open; the calibration
+        // step (last) always starts open.
+        let mut steps = summaries.map(|summary| (summary, true));
+        for (index, (summary, open)) in steps.iter_mut().enumerate() {
+            *open = self.setup_steps[index].open(summary.complete, settling, index == 3);
+        }
+        let mut toggled = [false; 4];
+        toggled[0] = section(ui, "01", "Connect your trackers", &steps[0], |ui| {
             ui.label("Power on your WiFi trackers on this PC's local network.");
             let online = s.trackers.iter().filter(|t| connected(t)).count();
             ui.label(
@@ -273,7 +292,7 @@ impl ChadApp {
                 );
             }
         });
-        section(ui, "02", "Assign body locations", |ui| {
+        toggled[1] = section(ui, "02", "Assign body locations", &steps[1], |ui| {
             small(
                 ui,
                 "Six trackers are required: chest, hip, both thighs and both calves. Feet and upper arms are optional (up to 10 trackers; experimental). Match each physical tracker to its location.",
@@ -281,7 +300,7 @@ impl ChadApp {
             self.identification(ui, s);
             self.assignments(ui, s);
         });
-        section(ui, "03", "Set your standing scale", |ui| {
+        toggled[2] = section(ui, "03", "Set your standing scale", &steps[2], |ui| {
             ui.label("Standing eye height");
             ui.horizontal(|ui| {
                 let response = ui.add(
@@ -386,7 +405,7 @@ impl ChadApp {
                 );
             });
         });
-        section(ui, "04", "Calibrate your pose", |ui| {
+        toggled[3] = section(ui, "04", "Calibrate your pose", &steps[3], |ui| {
             ui.label("Stand upright with feet parallel under your hips and arms relaxed. Face your head and torso in the same direction and keep still.");
             small(ui, &s.mode_status);
             if s.desktop_session {
@@ -421,23 +440,17 @@ impl ChadApp {
                     "Choose a comfortable direction and face it with your headset and torso throughout capture. The headset supplies the live facing reference; the camera view does not change it.",
                 );
             }
-            let required = [
-                "chest",
-                "hip",
-                "left_thigh",
-                "right_thigh",
-                "left_calf",
-                "right_calf",
-            ];
-            let ready = required
-                .iter()
+            let ready = Role::CORE
+                .into_iter()
                 .filter(|role| {
                     s.trackers.iter().any(|tracker| {
-                        tracker.role.as_deref() == Some(**role) && tracker.eligible_for_calibration
+                        tracker.role.as_deref() == Some(role_id(*role))
+                            && tracker.eligible_for_calibration
                     })
                 })
                 .count();
-            let all_ready = ready == required.len();
+            let all_ready = ready == Role::CORE.len();
+            calibration_roster_ui(ui, s);
             match s.calibration_method {
                 CalibrationMethod::Movement => self.movement_calibration(ui, s, all_ready),
                 CalibrationMethod::SkiPose => self.ski_pose_calibration(ui, s, all_ready),
@@ -487,7 +500,8 @@ impl ChadApp {
                 small(
                     ui,
                     &format!(
-                        "{ready}/6 required locations ready: chest, hip, both thighs and both calves. Each needs a fresh measurement or explicit firmware-held compatibility eligibility; connection alone is insufficient."
+                        "{ready}/{} required locations ready: chest, hip, both thighs and both calves. Each needs a fresh measurement or explicit firmware-held compatibility eligibility; connection alone is insufficient.",
+                        Role::CORE.len()
                     ),
                 );
             }
@@ -505,6 +519,12 @@ impl ChadApp {
                 self.handle.send(Command::ClearCalibration);
             }
         });
+        // The user's own toggle wins for the rest of the session.
+        for (index, clicked) in toggled.into_iter().enumerate() {
+            if clicked {
+                self.setup_steps[index].toggle(steps[index].1);
+            }
+        }
         self.manual_mounting(ui, s);
         if ui.button("Save setup profile").clicked() {
             self.handle.send(Command::SaveProfile);
@@ -689,7 +709,7 @@ impl ChadApp {
                             let label = format!(
                                 "{}{} · {}",
                                 body_role_label(&mount.role),
-                                if OPTIONAL_ROLE_IDS.contains(&mount.role.as_str()) { " (optional)" } else { "" },
+                                if optional_role_id(&mount.role) { " (optional)" } else { "" },
                                 if mount.confirmed { "confirmed" } else { "not confirmed" }
                             );
                             ui.selectable_value(&mut self.manual_role, mount.role.clone(), label);
@@ -982,7 +1002,7 @@ impl ChadApp {
                     });
                     assignment_orientation_status(ui, tracker);
                     if let Some(role) = tracker.role.as_deref() {
-                        let optional = OPTIONAL_ROLE_IDS.contains(&role);
+                        let optional = optional_role_id(role);
                         let (text, color) = match direction_state(s, role) {
                             Some(true) => ("Direction confirmed", TEAL),
                             Some(false) if optional => (
@@ -1772,15 +1792,201 @@ fn create_tray(
         .build()?)
 }
 
-fn section(ui: &mut egui::Ui, index: &str, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(5.);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(index).color(TEAL).strong());
-        ui.label(RichText::new(title).size(16.).strong());
+/// Trackers and saved assignments appear over the first seconds after launch;
+/// a Setup step that proves complete within this time starts collapsed.
+const SETUP_SETTLING_SECS: f64 = 10.0;
+
+/// One-line state of a numbered Setup step, shown in its header.
+#[derive(Debug, Clone, PartialEq)]
+struct StepSummary {
+    text: String,
+    /// Nothing left to do in this step: it may start collapsed.
+    complete: bool,
+    /// Needs attention: marked in amber even while the step is collapsed.
+    problem: bool,
+}
+
+/// Open/closed state of one Setup step for this session.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct StepState {
+    /// The user's own toggle; always wins.
+    manual: Option<bool>,
+    /// The default this step settled in, so it does not fold away (or pop
+    /// open) under the user while they are working in it.
+    settled: Option<bool>,
+}
+
+impl StepState {
+    /// Whether the step is open. Without a manual toggle: `always_open` steps
+    /// are open; a step that is complete while still unsettled collapses and
+    /// stays so; one still incomplete when `settling` ends stays open.
+    fn open(&mut self, complete: bool, settling: bool, always_open: bool) -> bool {
+        if let Some(manual) = self.manual {
+            return manual;
+        }
+        if always_open {
+            return true;
+        }
+        if let Some(settled) = self.settled {
+            return settled;
+        }
+        if complete {
+            self.settled = Some(false);
+            return false;
+        }
+        if !settling {
+            self.settled = Some(true);
+        }
+        true
+    }
+
+    fn toggle(&mut self, shown_open: bool) {
+        self.manual = Some(!shown_open);
+    }
+}
+
+/// Step 01: complete when trackers are connected and none with a body
+/// location has dropped out.
+fn connect_step_summary(s: &Snapshot) -> StepSummary {
+    let online = s.trackers.iter().filter(|t| connected(t)).count();
+    let lost = s
+        .trackers
+        .iter()
+        .filter(|t| t.role.is_some() && !connected(t))
+        .count();
+    let mut text = format!("{online} connected / {} discovered", s.trackers.len());
+    if lost > 0 {
+        text.push_str(&format!(" · {lost} assigned not connected"));
+    }
+    StepSummary {
+        text,
+        complete: online > 0 && lost == 0,
+        problem: online == 0 || lost > 0,
+    }
+}
+
+/// Step 02: complete when all six required locations have a tracker.
+fn assign_step_summary(s: &Snapshot) -> StepSummary {
+    let assigned = |role: &Role| {
+        s.trackers
+            .iter()
+            .any(|t| t.role.as_deref() == Some(role_id(*role)))
+    };
+    let required = Role::CORE.iter().filter(|role| assigned(role)).count();
+    let optional = OPTIONAL_ROLES.iter().filter(|role| assigned(role)).count();
+    let complete = required == Role::CORE.len();
+    let mut text = if complete {
+        format!("{required} required")
+    } else {
+        format!("{required}/{} required", Role::CORE.len())
+    };
+    if optional > 0 {
+        text.push_str(&format!(" + {optional} optional"));
+    }
+    text.push_str(" assigned");
+    StepSummary {
+        text,
+        complete,
+        problem: !complete,
+    }
+}
+
+/// Step 03: complete with a saved eye height; a live headset height outside
+/// the allowed difference is a problem.
+fn height_step_summary(s: &Snapshot) -> StepSummary {
+    let set = s.height_m.is_finite() && s.height_m > 0.5;
+    let mismatch = s.hmd_standing_height_m.is_some_and(|height| {
+        let tolerance = s.calibration_height_tolerance_m;
+        tolerance > 0. && (height - s.height_m).abs() > tolerance
     });
-    body(ui);
+    StepSummary {
+        text: if !set {
+            "eye height not set".to_owned()
+        } else if mismatch {
+            format!("eye height {:.3} m · headset height differs", s.height_m)
+        } else {
+            format!("eye height {:.3} m", s.height_m)
+        },
+        complete: set && !mismatch,
+        problem: !set || mismatch,
+    }
+}
+
+/// Step 04 always starts open; its header still states the calibration.
+fn calibrate_step_summary(s: &Snapshot) -> StepSummary {
+    let (text, complete) = if calibration_active(s) {
+        ("capture in progress", false)
+    } else if s.direction_calibrated {
+        ("calibrated", true)
+    } else if s.calibrated {
+        ("neutral captured · direction not calibrated", false)
+    } else {
+        ("not calibrated", false)
+    };
+    let left_out = s.neutral_optional_skipped.len();
+    StepSummary {
+        text: if left_out > 0 {
+            format!("{text} · {left_out} optional left out")
+        } else {
+            text.to_owned()
+        },
+        complete: complete && left_out == 0,
+        problem: !complete || left_out > 0,
+    }
+}
+
+/// A numbered Setup step with a clickable header (number, title, one-line
+/// summary) and whether it is shown open. Returns whether the header was
+/// clicked; the caller owns the open/closed state.
+fn section(
+    ui: &mut egui::Ui,
+    index: &str,
+    title: &str,
+    (summary, open): &(StepSummary, bool),
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let open = *open;
+    ui.add_space(5.);
+    // Title on one line, the status summary on its own line below it: side by
+    // side the summary wraps mid-phrase in the narrow setup column.
+    let row = ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            let (_, icon) = ui.allocate_exact_size(egui::vec2(12., 16.), Sense::hover());
+            egui::collapsing_header::paint_default_icon(ui, if open { 1. } else { 0. }, &icon);
+            ui.add(egui::Label::new(RichText::new(index).color(TEAL).strong()).selectable(false));
+            ui.add(egui::Label::new(RichText::new(title).size(16.).strong()).selectable(false));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(20.);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&summary.text)
+                        .small()
+                        .color(if summary.problem { AMBER } else { MUTED }),
+                )
+                .selectable(false),
+            );
+        });
+    });
+    let clicked = ui
+        .interact(
+            row.response.rect,
+            ui.make_persistent_id(("setup_step", index)),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open {
+            "Click to collapse this step"
+        } else {
+            "Click to expand this step"
+        })
+        .clicked();
+    if open {
+        body(ui);
+    }
     ui.add_space(7.);
     ui.separator();
+    clicked
 }
 const MOVEMENT_INSTRUCTIONS: &str = "After the tone: bow forward once as if greeting someone, then lift each knee twice (or do two slow squats). Keep facing the same direction, knees pointing forward, no twisting. You do not need to hold any pose.";
 
@@ -2077,23 +2283,108 @@ fn optional_heading_diagnostics(ui: &mut egui::Ui, s: &Snapshot) {
 
 /// (feet, upper arms) assigned among the optional roles.
 fn optional_assigned(s: &Snapshot) -> (bool, bool) {
-    let assigned = |roles: [&str; 2]| {
-        s.trackers
-            .iter()
-            .any(|t| t.role.as_deref().is_some_and(|role| roles.contains(&role)))
+    let assigned = |roles: [Role; 2]| {
+        roles.into_iter().any(|role| {
+            s.trackers
+                .iter()
+                .any(|t| t.role.as_deref() == Some(role_id(role)))
+        })
     };
     (
-        assigned(["left_foot", "right_foot"]),
-        assigned(["left_upper_arm", "right_upper_arm"]),
+        assigned([Role::LeftFoot, Role::RightFoot]),
+        assigned([Role::LeftUpperArm, Role::RightUpperArm]),
     )
 }
 
-const OPTIONAL_ROLE_IDS: [&str; 4] = [
-    "left_foot",
-    "right_foot",
-    "left_upper_arm",
-    "right_upper_arm",
-];
+/// One body role's part in the next neutral capture.
+#[derive(Debug, PartialEq)]
+struct RosterRow {
+    label: &'static str,
+    optional: bool,
+    /// The role would be captured right now.
+    ready: bool,
+    /// The last neutral capture left this optional tracker out.
+    skipped_last: bool,
+    detail: String,
+}
+
+/// Every required role (assigned or not) and every assigned optional role,
+/// with whether a neutral capture would include it now.
+fn calibration_roster(s: &Snapshot) -> Vec<RosterRow> {
+    Role::ALL
+        .into_iter()
+        .filter_map(|role| {
+            let id = role_id(role);
+            let optional = optional_role_id(id);
+            let tracker = s.trackers.iter().find(|t| t.role.as_deref() == Some(id));
+            if optional && tracker.is_none() {
+                return None;
+            }
+            let blocker = s.neutral_optional_blockers.iter().find(|b| b.role == id);
+            let skipped = s.neutral_optional_skipped.iter().find(|b| b.role == id);
+            let (ready, mut detail) = match (tracker, blocker) {
+                (None, _) => (false, "not assigned".to_owned()),
+                (Some(_), Some(blocker)) => {
+                    (false, format!("would be left out now: {}", blocker.reason))
+                }
+                (Some(tracker), None) if !tracker.eligible_for_calibration => {
+                    (false, "no fresh data".to_owned())
+                }
+                (Some(_), None) => (true, "ready".to_owned()),
+            };
+            if let Some(skipped) = skipped {
+                detail.push_str(&format!(
+                    " · left out of the last neutral capture ({}); recalibrate to include it",
+                    skipped.reason
+                ));
+            }
+            Some(RosterRow {
+                label: role_label(role),
+                optional,
+                ready,
+                skipped_last: skipped.is_some(),
+                detail,
+            })
+        })
+        .collect()
+}
+
+/// Compact list of the trackers taking part in calibration, shown before the
+/// calibrate buttons so a missing or moving tracker is visible beforehand.
+fn calibration_roster_ui(ui: &mut egui::Ui, s: &Snapshot) {
+    let rows = calibration_roster(s);
+    if s.trackers.iter().all(|tracker| tracker.role.is_none()) {
+        return;
+    }
+    small(ui, "Trackers taking part in calibration:");
+    for row in &rows {
+        let name = if row.optional {
+            format!("{} (optional)", row.label)
+        } else {
+            row.label.to_owned()
+        };
+        let color = if row.ready && !row.skipped_last {
+            TEAL
+        } else {
+            AMBER
+        };
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("{name}: {}", row.detail))
+                    .small()
+                    .color(color),
+            )
+            .wrap(),
+        );
+    }
+    if rows.iter().any(|row| row.optional) {
+        small(
+            ui,
+            "Optional trackers never block the six required ones. One that is not holding still at the neutral capture is left out (foot inferred from the shin, no elbow tracker) until you recalibrate; the capture waits up to 2 s for it.",
+        );
+    }
+    ui.add_space(4.);
+}
 
 /// Direction state of an assigned tracker, from the core's manual mount view.
 fn direction_state(s: &Snapshot, role: &str) -> Option<bool> {
@@ -2105,8 +2396,9 @@ fn direction_state(s: &Snapshot, role: &str) -> Option<bool> {
 
 /// One-line summary of the optional trackers for the 10-point setup check.
 fn optional_summary(s: &Snapshot) -> Option<String> {
-    let assigned: Vec<&str> = OPTIONAL_ROLE_IDS
+    let assigned: Vec<&str> = OPTIONAL_ROLES
         .into_iter()
+        .map(role_id)
         .filter(|role| s.trackers.iter().any(|t| t.role.as_deref() == Some(*role)))
         .collect();
     if assigned.is_empty() {
@@ -2126,8 +2418,9 @@ fn optional_summary(s: &Snapshot) -> Option<String> {
         .map(|role| body_role_label(role))
         .collect();
     Some(format!(
-        "Optional trackers: {}/4 assigned, {fresh} with fresh data, {} direction-confirmed{}. Not required; an unconfirmed foot is inferred from the shin and an unconfirmed upper arm publishes no elbow tracker.",
+        "Optional trackers: {}/{} assigned, {fresh} with fresh data, {} direction-confirmed{}. Not required; an unconfirmed foot is inferred from the shin and an unconfirmed upper arm publishes no elbow tracker.",
         assigned.len(),
+        OPTIONAL_ROLES.len(),
         confirmed.len(),
         if confirmed.is_empty() {
             String::new()
@@ -3179,6 +3472,16 @@ fn draw_scene(
             Vec3::new(0.13, height * 0.57, 0.),
             Vec3::new(0.13, height * 0.29, 0.),
             Vec3::new(0.13, 0.07, 0.),
+            // Shoulders, elbows and wrists (arms hanging), then toes (-Z is
+            // forward): the same parts the calibrated skeleton shows.
+            Vec3::new(-0.19, height * 0.80, 0.),
+            Vec3::new(-0.21, height * 0.63, 0.),
+            Vec3::new(-0.22, height * 0.47, 0.),
+            Vec3::new(0.19, height * 0.80, 0.),
+            Vec3::new(0.21, height * 0.63, 0.),
+            Vec3::new(0.22, height * 0.47, 0.),
+            Vec3::new(-0.13, 0.02, -0.18),
+            Vec3::new(0.13, 0.02, -0.18),
         ];
         for (a, b) in [
             (0, 1),
@@ -3189,6 +3492,14 @@ fn draw_scene(
             (2, 6),
             (6, 7),
             (7, 8),
+            (1, 9),
+            (9, 10),
+            (10, 11),
+            (1, 12),
+            (12, 13),
+            (13, 14),
+            (5, 15),
+            (8, 16),
         ] {
             line3(points[a], points[b], 2., Color32::from_rgb(56, 73, 88));
         }
@@ -3687,6 +3998,138 @@ mod optional_tracker_ui_tests {
                 && arms.contains("not during the bow")
         );
         assert!(arms.contains("synthetic data only"));
+    }
+
+    #[test]
+    fn setup_step_state_follows_completeness_until_settled_and_manual_wins() {
+        // Complete during start-up: collapses and stays collapsed when the
+        // step later becomes incomplete (the header marks the problem).
+        let mut step = StepState::default();
+        assert!(step.open(false, true, false), "open while still settling");
+        assert!(!step.open(true, true, false));
+        assert!(!step.open(false, false, false));
+        // Still incomplete when settling ends: stays open even once complete,
+        // so it does not fold away while the user works in it.
+        let mut step = StepState::default();
+        assert!(step.open(false, false, false));
+        assert!(step.open(true, false, false));
+        // The calibration step starts open whatever its state.
+        let mut step = StepState::default();
+        assert!(step.open(true, true, true));
+        // A manual toggle wins over everything, both ways.
+        step.toggle(true);
+        assert!(!step.open(false, false, true));
+        step.toggle(false);
+        assert!(step.open(true, true, false));
+    }
+
+    #[test]
+    fn setup_step_summaries_report_state_and_problems() {
+        let live = |id: &str, role: Option<&str>, age: Option<f32>| TrackerView {
+            id: id.into(),
+            role: role.map(str::to_owned),
+            device_packet_age_seconds: age,
+            ..Default::default()
+        };
+        let mut s = Snapshot::default();
+        let connect = connect_step_summary(&s);
+        assert_eq!(connect.text, "0 connected / 0 discovered");
+        assert!(!connect.complete && connect.problem);
+        let assign = assign_step_summary(&s);
+        assert_eq!(assign.text, "0/6 required assigned");
+        assert!(!assign.complete && assign.problem);
+
+        for (index, role) in Role::CORE.into_iter().enumerate() {
+            s.trackers
+                .push(live(&format!("t{index}"), Some(role_id(role)), Some(0.1)));
+        }
+        s.trackers.push(live("foot", Some("left_foot"), Some(0.1)));
+        s.trackers.push(live("spare", None, None));
+        let connect = connect_step_summary(&s);
+        assert_eq!(connect.text, "7 connected / 8 discovered");
+        assert!(connect.complete && !connect.problem);
+        let assign = assign_step_summary(&s);
+        assert_eq!(assign.text, "6 required + 1 optional assigned");
+        assert!(assign.complete && !assign.problem);
+
+        // An assigned tracker drops out: flagged even though the step was complete.
+        s.trackers[0].device_packet_age_seconds = Some(9.0);
+        let connect = connect_step_summary(&s);
+        assert_eq!(
+            connect.text,
+            "6 connected / 8 discovered · 1 assigned not connected"
+        );
+        assert!(!connect.complete && connect.problem);
+        // A required location loses its tracker.
+        s.trackers[1].role = None;
+        let assign = assign_step_summary(&s);
+        assert_eq!(assign.text, "5/6 required + 1 optional assigned");
+        assert!(assign.problem);
+
+        s.height_m = 1.5;
+        s.calibration_height_tolerance_m = 0.1;
+        let height = height_step_summary(&s);
+        assert_eq!(height.text, "eye height 1.500 m");
+        assert!(height.complete && !height.problem);
+        s.hmd_standing_height_m = Some(1.8);
+        let height = height_step_summary(&s);
+        assert!(height.text.contains("differs"), "{}", height.text);
+        assert!(!height.complete && height.problem);
+        s.height_m = 0.0;
+        assert_eq!(height_step_summary(&s).text, "eye height not set");
+
+        assert_eq!(calibrate_step_summary(&s).text, "not calibrated");
+        s.calibrated = true;
+        assert!(calibrate_step_summary(&s).problem);
+        s.direction_calibrated = true;
+        let calibrate = calibrate_step_summary(&s);
+        assert_eq!(calibrate.text, "calibrated");
+        assert!(calibrate.complete && !calibrate.problem);
+        s.neutral_optional_skipped
+            .push(crate::model::OptionalNeutralView {
+                role: "left_foot".into(),
+                reason: "Left foot data is stale".into(),
+            });
+        let calibrate = calibrate_step_summary(&s);
+        assert_eq!(calibrate.text, "calibrated · 1 optional left out");
+        assert!(calibrate.problem);
+    }
+
+    #[test]
+    fn calibration_roster_lists_required_and_assigned_optional_roles() {
+        use crate::model::OptionalNeutralView;
+        let mut s = Snapshot {
+            trackers: vec![
+                tracker("a", "chest", true),
+                tracker("b", "hip", false),
+                tracker("c", "left_foot", true),
+                tracker("d", "right_upper_arm", true),
+            ],
+            ..Default::default()
+        };
+        s.neutral_optional_blockers.push(OptionalNeutralView {
+            role: "right_upper_arm".into(),
+            reason: "Right upper arm is moving".into(),
+        });
+        s.neutral_optional_skipped.push(OptionalNeutralView {
+            role: "left_foot".into(),
+            reason: "Left foot data is stale".into(),
+        });
+        let rows = calibration_roster(&s);
+        // All six required roles, plus only the assigned optional ones.
+        assert_eq!(rows.len(), Role::CORE.len() + 2);
+        let row = |label: &str| rows.iter().find(|row| row.label == label).unwrap();
+        assert!(row("Chest").ready && !row("Chest").optional);
+        assert_eq!(row("Hip").detail, "no fresh data");
+        assert_eq!(row("Left thigh").detail, "not assigned");
+        assert!(!row("Left thigh").ready);
+        let foot = row("Left foot");
+        assert!(foot.optional && foot.ready && foot.skipped_last);
+        assert!(foot.detail.contains("left out of the last neutral capture"));
+        let arm = row("Right upper arm");
+        assert!(arm.optional && !arm.ready && !arm.skipped_last);
+        assert!(arm.detail.contains("Right upper arm is moving"));
+        assert!(rows.iter().all(|row| row.label != "Right foot"));
     }
 
     #[test]
