@@ -1,6 +1,6 @@
 # Two-pose mounting calibration
 
-> **Status (2026-11-15): fallback.** The app's primary direction calibration is now [movement calibration](motion-calibration.md) (neutral, then a bow and knee lifts or squats, accumulated without holding a pose). This held skiing-pose method remains available in Setup as **Use held skiing pose instead** and through `TrackingCore::calibrate_forward`, unchanged. Both solve the same left heading alignment and right mounting described below.
+> **Status (2026-11-15): fallback.** The app's primary direction calibration is now [movement calibration](motion-calibration.md) (neutral, then a bow and knee lifts or squats, accumulated without holding a pose). This held skiing-pose method remains available in **Settings → Tracking** as **Held ski pose** and through `TrackingCore::calibrate_forward`, unchanged. Both solve the same left heading alignment and right mounting described below.
 
 This experiment corrects a concrete failure of the initial neutral-only implementation. A neutral pose can make all segment orientations look aligned while their subsequent bend directions remain wrong. A facing arrow helps explain the reference frame, but cannot identify a tracker mount by itself.
 

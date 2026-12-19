@@ -2037,6 +2037,11 @@ impl TrackingCore {
         self.recovery = RecoveryState::Idle;
     }
 
+    /// An unsuccessful later request need not discard a previous recovery.
+    pub fn can_undo_recovery(&self) -> bool {
+        self.recovery_undo.is_some()
+    }
+
     /// Subtracts exactly the per-role yaw deltas the last recovery applied.
     /// Corrections accrued after the recovery, including stance-filter
     /// corrections, are kept; with none accrued the published headings return
@@ -2856,6 +2861,12 @@ impl TrackingCore {
         }
     }
 
+    /// Saved functional mounts participate in neutral capture even before
+    /// the current session has a valid heading. Recovery can skip optional roles.
+    pub fn required_for_neutral(&self, role: Role) -> bool {
+        Role::CORE.contains(&role) || self.functional_roles.contains(&role)
+    }
+
     fn neutral_gate(
         &self,
         now: f64,
@@ -2904,8 +2915,7 @@ impl TrackingCore {
             validated: BTreeSet::new(),
         };
         for (role, id) in &self.assignments {
-            let core_role = Role::CORE.contains(role);
-            if !core_role && !self.functional_roles.contains(role) {
+            if !self.required_for_neutral(*role) {
                 continue;
             }
             match self.neutral_role_check(*role, id, now, head, recovery) {
@@ -2915,7 +2925,7 @@ impl TrackingCore {
                 }
                 // Recovery requires only the core roles. A stale, moving or
                 // otherwise unchecked optional role keeps its yaw unchanged.
-                Err(_) if recovery && !core_role => {}
+                Err(_) if recovery && !Role::CORE.contains(role) => {}
                 Err(error) => return Err(error),
             }
         }

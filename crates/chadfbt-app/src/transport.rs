@@ -126,6 +126,9 @@ struct Sensor {
 
 impl Sensor {
     fn mark_measured(&mut self, now: f64) {
+        if !self.measurement_valid {
+            self.view.measurement_epoch = self.view.measurement_epoch.wrapping_add(1);
+        }
         self.measurement_valid = true;
         self.observe_rotation_rate(now);
     }
@@ -347,6 +350,9 @@ fn establish_session(
     if let Some(previous) = devices.get_mut(&source) {
         remember_session(history, reconnected, previous);
         if !previous.name.is_empty() && previous.name != identity {
+            // A reused endpoint must not carry battery or packet statistics
+            // over to a different tracker.
+            *previous = Device::default();
             for sensor in sensors.values_mut() {
                 if sensor.device_source == Some(source) {
                     sensor.device_source = None;
@@ -796,6 +802,10 @@ impl TrackerHub {
         }
     }
 
+    pub fn receiver_available(&self) -> bool {
+        !self.receiver_lost
+    }
+
     fn lose_receiver(&mut self) {
         if !self.receiver_lost {
             self.receiver_lost = true;
@@ -913,6 +923,7 @@ impl TrackerHub {
                 remember_session(&mut self.history, &mut self.reconnected, &mut device);
                 for (id, sensor) in &mut self.sensors {
                     if sensor.device_source == Some(source) {
+                        sensor.device_source = None;
                         sensor.measurement_valid = false;
                         sensor.hold_valid = false;
                         sensor.continuity_since = None;
@@ -1210,7 +1221,6 @@ impl TrackerHub {
                     );
                     sensor.view.firmware = device.firmware.clone();
                     sensor.view.orientation = q;
-                    sensor.view.battery = device.battery;
                     sensor.view.packets += 1;
                     sensor.mark_measured(at);
                     device.lineage = true;
@@ -1350,6 +1360,8 @@ impl TrackerHub {
                 v.transport_invalidated = !s.measurement_valid || s.drain_pending;
                 v.acceleration_age_seconds = s.last_accel.map(|t| (now - t).max(0.) as f32);
                 if let Some(device) = s.device_source.and_then(|source| self.devices.get(&source)) {
+                    // Battery is device-wide and may change without any new rotation.
+                    v.battery = device.battery;
                     v.device_packet_age_seconds = Some((now - device.last_seen).max(0.) as f32);
                     v.device_packets = device.accepted_packets;
                     v.device_sequence_missing = device.sequence_missing;
@@ -1473,6 +1485,91 @@ mod tests {
         let measured = hub.poll(1.0);
         assert_eq!(measured.len(), 1);
         (hub, tx)
+    }
+
+    #[test]
+    fn receiver_loss_remains_visible_after_the_notice_is_read() {
+        let (mut hub, tx) = test_hub();
+        assert!(hub.receiver_available());
+        drop(tx);
+        hub.poll(1.0);
+        assert!(hub.notice.take().is_some());
+        hub.poll(2.0);
+        assert!(!hub.receiver_available());
+    }
+
+    #[test]
+    fn battery_updates_all_sensors_without_refreshing_their_rotations() {
+        let (mut hub, tx) = connected("test", 0);
+        send(&tx, sensor_info(3, 1, 1), 1.0);
+        send(&tx, rotation(4, 1, 0.2), 1.0);
+        hub.poll(1.0);
+        for (sequence, at, level) in [(5, 1.5, 0.75_f32), (6, 2.0, 0.5)] {
+            send(&tx, datagram(12, sequence, &level.to_be_bytes()), at);
+            hub.poll(at);
+            let views = hub.views(at);
+            assert_eq!(views.len(), 2);
+            for sensor in views {
+                assert_eq!(sensor.battery, Some(level));
+                assert_eq!(sensor.packets, 1);
+                assert_eq!(sensor.age_seconds, (at - 1.0) as f32);
+                assert!(sensor.estimated_held);
+            }
+        }
+        // A late report cannot replace the most recent level.
+        send(&tx, datagram(12, 5, &1.0_f32.to_be_bytes()), 2.1);
+        hub.poll(2.1);
+        assert!(hub.views(2.1).iter().all(|s| s.battery == Some(0.5)));
+    }
+
+    #[test]
+    fn reused_endpoint_does_not_transfer_connection_or_battery_to_another_tracker() {
+        for interrupted in [false, true] {
+            let (mut hub, tx) = connected("test", 0);
+            send(&tx, datagram(12, 3, &0.5_f32.to_be_bytes()), 1.1);
+            hub.poll(1.1);
+            assert_eq!(hub.views(1.1)[0].battery, Some(0.5));
+            if interrupted {
+                tx.send(ReceiverEvent::Disrupted { error: None }).unwrap();
+                send_backlog(&tx, handshake("test"), 1.2);
+                tx.send(ReceiverEvent::CaughtUp { at: 1.25 }).unwrap();
+            }
+            let mut next = handshake("test");
+            *next.last_mut().unwrap() = 7; // alternate synthetic identity
+            send(&tx, next, 1.3);
+            send(&tx, rotation(1, 0, 0.1), 1.4);
+            hub.poll(1.4);
+            let views = hub.views(1.4);
+            assert_eq!(views.len(), 2);
+            let old = views.iter().find(|s| s.id == ID).unwrap();
+            assert_eq!(old.device_packet_age_seconds, None);
+            assert!(old.transport_invalidated);
+            assert!(!old.eligible_for_calibration);
+            let new = views.iter().find(|s| s.id != ID).unwrap();
+            assert_eq!(new.battery, None);
+            assert_eq!(new.device_packets, 2);
+            assert_eq!(new.device_packet_age_seconds, Some(0.0));
+        }
+    }
+
+    #[test]
+    fn handshake_between_snapshots_changes_measurement_epoch_even_if_packets_increase() {
+        let (mut hub, tx) = connected("test", 0);
+        let first = hub.views(1.0).remove(0);
+        send(&tx, rotation(3, 0, 0.2), 1.01);
+        hub.poll(1.01);
+        let next = hub.views(1.01).remove(0);
+        assert_eq!(next.measurement_epoch, first.measurement_epoch);
+        assert!(next.packets > first.packets);
+
+        send(&tx, handshake("test"), 1.02);
+        send(&tx, rotation(1, 0, 0.3), 1.03);
+        hub.poll(1.03);
+        let rejoined = hub.views(1.03).remove(0);
+        assert_eq!(rejoined.id, next.id);
+        assert!(!rejoined.transport_invalidated);
+        assert!(rejoined.packets > next.packets);
+        assert_ne!(rejoined.measurement_epoch, next.measurement_epoch);
     }
 
     #[test]

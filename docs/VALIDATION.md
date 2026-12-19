@@ -1,5 +1,26 @@
 # Validation record
 
+## Native interface and identification · December 19, 2026
+
+### Software checks
+
+- The Windows Rust workspace passed 500 tests with one opt-in Windows speech playback test ignored. Formatting and Clippy with warnings denied passed. The release build ran the native wire layout, receiver and tracker role suites. The pinned OpenVR headers still issue unused parameter warnings.
+- Twenty interaction tests drive the production egui widgets with synthetic keyboard and pointer events and inspect visible labels and worker commands. They cover the daily controls at eight window sizes, height editing and cancellation, headset availability, movement retry and cancellation, assignment in either order, interrupted suggestions, manual mounting, recovery, profile protection, output status and worker failure.
+- Native offscreen WGPU renders used simulated snapshots with output disabled. The visual checks covered Overview, Trackers, calibration, Settings, manual mounting, Diagnostics, errors and compact layouts. Five additional local simulation checks exercised isolation, countdown and cancellation, delayed height, saved locations and motion at different observation rates. Captures and local harnesses stay in ignored local storage.
+- Synthetic transport and output tests cover a same-identity handshake between snapshots, battery changes without new rotations, local socket errors and retry, a headset returning at desk height, and seated tracking in a continuous session. Auto requires a worn headset before publishing after a long absence. The delivery status cannot establish that a receiving application consumed a datagram.
+
+### Identification checks
+
+The in-tree detector tests cover competing motion, noise, discontinuities and explicit confirmation. An additional local comparison replayed 14,848 pairs of generated sensor sequences through the previous detector and the revised detector. In three groups of 512 trials each, one tracker made a clear quarter turn and return with five moving neighbors, with dropped samples, or after idling. The previous detector suggested the intended tracker in 0 of those 1,536 cases. The revised detector suggested it in all 1,536. The 1,024 similar-turn and common-sway cases in the main comparison stayed ambiguous. Another 2,048 synthetic checks varied sensor restarts during capture and confirmation.
+
+These are controlled examples. Fast flicks may be missed, strong repeated vibration can look like a turn and a slower competing turn can win. Suggestions always need confirmation. The numbers describe these generated sequences only.
+
+### Live validation still needed
+
+The redesigned native window and tray, physical tracker identification, worn calibration, headset audio and SteamVR or VRChat reception need live checks. The offscreen renderer cannot exercise desktop window management. These software checks establish neither anatomical accuracy nor comparative performance against SlimeVR.
+
+## Earlier validation history
+
 Evidence collected on the user's Windows machine on November 14, 2026. This document separates software checks, hardware transport observations, and unverified tracking claims.
 
 ## Build and environment

@@ -771,7 +771,9 @@ fn knee_correction_after_recovery_uses_its_own_budget_and_survives_recovery_undo
     let relative = yaw_degrees(&frame, Role::LeftThigh) - yaw_degrees(&frame, Role::LeftCalf);
     assert!(relative > 5.0, "relative knee correction {relative}°");
     // Undo removes only the recovery deltas, keeping later knee corrections.
+    assert!(core.can_undo_recovery());
     assert!(core.undo_recovery());
+    assert!(!core.can_undo_recovery());
     let time = (end + 3000) as f64 / 100.0;
     let undone = core.solve(time, &anchor(time, Quat::IDENTITY));
     let thigh = yaw_degrees(&undone, Role::LeftThigh);

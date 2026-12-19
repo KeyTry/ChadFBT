@@ -193,6 +193,61 @@ fn role_name(role: Role) -> String {
 fn role_value(name: &str) -> Option<Role> {
     serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
+
+fn apply_tracker_assignment(
+    core: &mut TrackingCore,
+    taps: &mut TapRecognizer,
+    id: String,
+    role: Option<&str>,
+) -> Result<(), tracking_core::CoreError> {
+    let role = role
+        .map(|name| {
+            role_value(name).ok_or_else(|| tracking_core::CoreError("Unknown tracker role".into()))
+        })
+        .transpose()?;
+    let assignments = core.export_profile().assignments;
+    if assignments
+        .iter()
+        .any(|a| a.sensor_id == id && Some(a.role) == role)
+    {
+        return Ok(());
+    }
+    let (mut next, removed): (Vec<_>, Vec<_>) = assignments
+        .into_iter()
+        .partition(|a| a.sensor_id != id && Some(a.role) != role);
+    if let Some(role) = role {
+        next.push(RoleAssignment {
+            sensor_id: id,
+            role,
+        });
+    }
+    // Only an accepted change voids the moved and displaced trackers' taps.
+    core.set_assignments(next)?;
+    for assignment in removed {
+        taps.reset_tracker(&assignment.sensor_id);
+    }
+    Ok(())
+}
+
+/// Keep the profile's complete role map separate from the list of devices
+/// actually discovered on the network. A saved assignment is not a connection.
+fn snapshot_assignments(
+    assignments: Vec<RoleAssignment>,
+    trackers: &mut [TrackerView],
+) -> BTreeMap<String, String> {
+    let by_role: BTreeMap<_, _> = assignments
+        .into_iter()
+        .map(|a| (role_name(a.role), a.sensor_id))
+        .collect();
+    for tracker in trackers {
+        tracker.role = by_role
+            .iter()
+            .find(|(_, id)| **id == tracker.id)
+            .map(|(role, _)| role.clone());
+    }
+    by_role
+}
+
 // Standing origin changes invalidate the calibration frame. Compare against a
 // stable reference, rather than consecutive frames, so slow changes accumulate.
 fn standing_space_changed(reference: &[f32; 12], current: &[f32; 12]) -> bool {
@@ -578,6 +633,80 @@ fn advance_deadline(deadline: f64, now: f64, period: f64) -> f64 {
     if next <= now { now + period } else { next }
 }
 
+/// All valid OSC components are attempted. A successful later component
+/// cannot hide an earlier failure in the same frame.
+#[derive(Default)]
+struct OscBatch {
+    attempted: bool,
+    failure: Option<io::ErrorKind>,
+}
+
+impl OscBatch {
+    fn record(&mut self, result: io::Result<usize>) {
+        self.attempted = true;
+        if let Err(error) = result {
+            self.failure = Some(error.kind());
+        }
+    }
+}
+
+/// Keep only the active route's local failure. Format it on UI snapshots,
+/// never in the high-rate publishing loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputFailure {
+    SteamVrUnavailable,
+    SteamVrSend(io::ErrorKind),
+    OscBind(io::ErrorKind),
+    OscSend(io::ErrorKind),
+}
+
+impl OutputFailure {
+    fn latest(
+        sink: OutputSink,
+        previous: Option<Self>,
+        steamvr: Option<&io::Result<usize>>,
+        osc: Result<OscBatch, io::ErrorKind>,
+    ) -> Option<Self> {
+        match sink {
+            OutputSink::Off => None,
+            OutputSink::SteamVr => match steamvr {
+                None => Some(Self::SteamVrUnavailable),
+                Some(Err(error)) => Some(Self::SteamVrSend(error.kind())),
+                Some(Ok(_)) => None,
+            },
+            OutputSink::Osc => match osc {
+                Err(kind) => Some(Self::OscBind(kind)),
+                Ok(batch) if batch.attempted => batch.failure.map(Self::OscSend),
+                // Throttled frames and frames without valid OSC poses do not
+                // retry a previous send. Never carry over a SteamVR failure.
+                Ok(_) => previous.filter(|error| matches!(error, Self::OscSend(_))),
+            },
+        }
+    }
+
+    fn detail(self) -> String {
+        match self {
+            Self::SteamVrUnavailable => {
+                "SteamVR bridge unavailable on this PC. Restart ChadFBT to retry.".into()
+            }
+            Self::SteamVrSend(kind) => {
+                format!("SteamVR target send failed on this PC ({kind}). Retrying.")
+            }
+            Self::OscBind(kind) => {
+                format!("Could not open the local OSC socket ({kind}). Restart ChadFBT to retry.")
+            }
+            Self::OscSend(kind) => format!("OSC send failed on this PC ({kind}). Retrying."),
+        }
+    }
+
+    fn mode_status(self) -> &'static str {
+        match self {
+            Self::SteamVrUnavailable | Self::SteamVrSend(_) => "Local SteamVR output failed",
+            Self::OscBind(_) | Self::OscSend(_) => "Local OSC output failed",
+        }
+    }
+}
+
 /// Rolling one-second solve rate and datagram-to-solve latency.
 #[derive(Default)]
 struct SolveStats {
@@ -675,12 +804,32 @@ fn write_profile_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-/// Whether a restarted tracker identity carries a body role (its calibration is then void).
-fn reconnect_affects_assignment(identities: &[String], assignments: &[RoleAssignment]) -> bool {
+fn sensor_restarted(sensor_id: &str, identities: &[String]) -> bool {
     identities.iter().any(|identity| {
-        let prefix = format!("{identity}/");
-        assignments.iter().any(|a| a.sensor_id.starts_with(&prefix))
+        sensor_id
+            .strip_prefix(identity.as_str())
+            .is_some_and(|suffix| suffix.starts_with('/'))
     })
+}
+
+/// A restarted device can host multiple assigned sensors. Invalidate each
+/// pending gesture and report whether calibration must be cleared as well.
+fn reset_restarted_taps(
+    identities: &[String],
+    assignments: &[RoleAssignment],
+    taps: &mut TapRecognizer,
+) -> bool {
+    if identities.is_empty() {
+        return false;
+    }
+    let mut affected = false;
+    for assignment in assignments {
+        if sensor_restarted(&assignment.sensor_id, identities) {
+            taps.reset_tracker(&assignment.sensor_id);
+            affected = true;
+        }
+    }
+    affected
 }
 
 /// How an anchor-helper exit is reported.
@@ -929,7 +1078,7 @@ struct Worker {
     core: TrackingCore,
     hub: Option<TrackerHub>,
     bridge: Option<steamvr_bridge::Bridge>,
-    osc: Option<UdpSocket>,
+    osc: io::Result<UdpSocket>,
     origin: Instant,
     anchors: Anchors,
     raw_from_standing: [f32; 12],
@@ -947,6 +1096,7 @@ struct Worker {
     presence: HeadsetPresence,
     /// Sink used by the last publish.
     sink: OutputSink,
+    output_failure: Option<OutputFailure>,
     /// Shutting down: nothing valid is published any more.
     suspended: bool,
     /// The current calibration request is a desktop calibration (latched
@@ -1133,7 +1283,7 @@ impl Worker {
                 None
             }
         };
-        let osc = UdpSocket::bind(("127.0.0.1", 0)).ok();
+        let osc = UdpSocket::bind(("127.0.0.1", 0));
         let session = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1156,6 +1306,7 @@ impl Worker {
             output_mode,
             presence: HeadsetPresence::default(),
             sink: OutputSink::Off,
+            output_failure: None,
             suspended: false,
             request_preview: false,
             auto_eye_height,
@@ -1473,7 +1624,7 @@ impl Worker {
     fn begin_motion_request(&mut self, now: f64, move_only: bool) {
         if move_only && let Err(error) = self.core.motion_calibration_available(now) {
             self.message(format!(
-                "Cannot start at the movement step: {error}. Use \"Calibrate by movement\" to capture neutral first."
+                "Cannot retry movement. {error}. Use \"Calibrate by movement\" to capture neutral first."
             ));
             return;
         }
@@ -1589,9 +1740,9 @@ impl Worker {
                     .replace("Hold the neutral pose while calibration checks the headset and trackers.", "Hold the skiing pose while each tracker's movement axis is checked.")
                     .replace("is moving; wait for the tap and body motion to settle", "is still settling; hold this bend a moment longer"),
                 CalibrationRequestPhase::Captured => if self.request_preview {
-                    "Forward direction captured for all six body trackers. Stand upright again and test the bend directions. Desktop calibration: it is aligned to the headset automatically when one is worn (except in Desktop only mode).".into()
+                    "Captured all six directions in desktop preview. Stand upright again and test each bend. Check the output indicator for headset alignment.".into()
                 } else {
-                    "Forward direction captured for all six body trackers. Stand upright again; output follows the selected mode.".into()
+                    "Forward direction captured for all six body trackers. Stand upright again and test each bend.".into()
                 },
                 CalibrationRequestPhase::TimedOut | CalibrationRequestPhase::Cancelled => view.message.replace("Calibration", "Forward-bend capture"),
                 CalibrationRequestPhase::Idle | CalibrationRequestPhase::Moving => view.message,
@@ -1607,9 +1758,9 @@ impl Worker {
                 ),
                 CalibrationRequestPhase::Captured => {
                     let next = if self.request_preview {
-                        "Stand upright and test the bend directions. Desktop calibration: nothing is sent; it is aligned to the headset automatically when one is worn (except in Desktop only mode)."
+                        "Captured in desktop preview. Stand upright and test your movement. Check the output indicator for the current status."
                     } else {
-                        "Stand normally and test your movement; output follows the selected mode. While you move, the stance heading filter (if enabled) refines the leg directions."
+                        "Stand upright and test your movement. Check the output indicator for the current status."
                     };
                     format!(
                         "Movement calibration accepted for all six body trackers ({}). {next}",
@@ -1620,7 +1771,7 @@ impl Worker {
                     if view.message.starts_with("Movement calibration did not finish") =>
                 {
                     format!(
-                        "{} Your neutral capture is kept: try the movement again, or use the held skiing pose instead.",
+                        "{} Use Retry movement while the neutral pose is available, or switch to the held ski pose.",
                         view.message
                     )
                 }
@@ -1632,11 +1783,12 @@ impl Worker {
             };
         } else if view.phase == CalibrationRequestPhase::Captured {
             view.message = if !self.core.direction_calibrated() {
-                "Neutral pose captured and preview centered. Next capture the forward bend to identify each tracker's movement axes.".into()
+                "Neutral pose captured and preview centered. Finish direction calibration on Overview or adjust and confirm each direction in Manual mounting.".into()
             } else if self.request_preview {
-                "Desktop neutral pose captured. Preview centered; learned mounting directions retained.".into()
+                "Desktop neutral pose captured. Preview centered and mounting directions retained."
+                    .into()
             } else {
-                "Neutral pose captured with headset heading; learned mounting directions retained."
+                "Neutral pose captured with headset heading and mounting directions retained."
                     .into()
             };
         }
@@ -1977,16 +2129,9 @@ impl Worker {
                     now,
                     "Body assignments changed. Start a new countdown when ready.",
                 );
-                let mut assignments = self.core.export_profile().assignments;
-                assignments.retain(|a| a.sensor_id != id);
-                if let Some(role) = role.and_then(|s| role_value(&s)) {
-                    assignments.retain(|a| a.role != role);
-                    assignments.push(RoleAssignment {
-                        sensor_id: id,
-                        role,
-                    });
-                }
-                if let Err(e) = self.core.set_assignments(assignments) {
+                if let Err(e) =
+                    apply_tracker_assignment(&mut self.core, &mut self.taps, id, role.as_deref())
+                {
                     self.message(e.to_string());
                 }
                 self.save();
@@ -2363,7 +2508,7 @@ impl Worker {
         let assignments = self.core.export_profile().assignments;
         // Only a restarted IMU that carries a body role voids the calibration; a
         // spare tracker rebooting, or a same-boot Wi-Fi re-handshake, does not.
-        if reconnect_affects_assignment(&reconnected, &assignments) {
+        if reset_restarted_taps(&reconnected, &assignments, &mut self.taps) {
             self.invalidate_calibration_request(
                 now,
                 "An assigned tracker restarted. Start a new countdown after reconnection.",
@@ -2394,7 +2539,10 @@ impl Worker {
                     .find(|a| a.sensor_id == measurement.id)
                     .map(|a| a.role)
             {
-                let torso = matches!(role, Role::Chest | Role::Hip);
+                // One drained batch may span the restart. Keep its whole-body
+                // evidence, but do not start a tap sequence across that boundary.
+                let torso = matches!(role, Role::Chest | Role::Hip)
+                    && !sensor_restarted(&measurement.id, &reconnected);
                 self.taps.sample(
                     &measurement.id,
                     torso,
@@ -2476,7 +2624,7 @@ impl Worker {
                     .any(|a| a.sensor_id == id && matches!(a.role, Role::Chest | Role::Hip));
                 let streams_acceleration =
                     self.accel_seen_at.get(&id).is_some_and(|at| now - at < 1.0);
-                if torso && !streams_acceleration {
+                if torso && !streams_acceleration && !sensor_restarted(&id, &reconnected) {
                     self.handle_tap_verdict(
                         TapVerdict::Gesture(TapEvent {
                             gesture: TapGesture::Double,
@@ -2610,14 +2758,13 @@ impl Worker {
 
     fn publish(&mut self, frame: &TrackingFrame, now: f64) {
         let state = self.publish_state(frame, now);
-        self.sink = output_mode::output_sink(self.output_mode, &state);
+        self.sink = output_mode::output_sink(self.output_mode, self.presence.present(), &state);
         self.sequence += 1;
         let poses = steamvr_poses(&frame.targets, self.sink == OutputSink::SteamVr);
         // The bridge sends every pose invalid if this exceeds its 250 ms limit.
         let pose_age_secs = (self.clock() - frame.at_secs).max(0.0) as f32;
-        let mut send_error = None;
-        if let Some(bridge) = &self.bridge
-            && let Err(error) = bridge.send_targets(&steamvr_bridge::Trackers {
+        let steamvr = self.bridge.as_ref().map(|bridge| {
+            bridge.send_targets(&steamvr_bridge::Trackers {
                 session: self.session,
                 sequence: self.sequence,
                 raw_from_standing: self.raw_from_standing,
@@ -2625,15 +2772,11 @@ impl Worker {
                 apply_angular_velocity: self.estimator.angular_velocity_output,
                 poses,
             })
-        {
-            send_error = Some(error);
-        }
-        if let Some(error) = send_error {
-            self.bridge_error(now, "target send", error);
-        }
+        });
+        let mut osc = OscBatch::default();
         if self.sink == OutputSink::Osc && now >= self.next_osc {
             self.next_osc = advance_deadline(self.next_osc, now, OSC_INTERVAL_SECS);
-            if let Some(socket) = &self.osc {
+            if let Ok(socket) = &self.osc {
                 for t in frame.targets.iter().filter(|t| t.valid) {
                     if let Some((p, r)) = outputs::unity_pose(t.position, t.orientation_xyzw) {
                         let id = target_index(t.role) + 1;
@@ -2642,25 +2785,28 @@ impl Worker {
                                 &format!("/tracking/trackers/{id}/{suffix}"),
                                 value,
                             ) {
-                                let _ = socket.send_to(&packet, "127.0.0.1:9000");
+                                osc.record(socket.send_to(&packet, "127.0.0.1:9000"));
                             }
                         }
                     }
                 }
             }
         }
+        self.output_failure = OutputFailure::latest(
+            self.sink,
+            self.output_failure,
+            steamvr.as_ref(),
+            self.osc.as_ref().map(|_| osc).map_err(io::Error::kind),
+        );
+        if let Some(Err(error)) = steamvr {
+            self.bridge_error(now, "target send", error);
+        }
     }
 
     fn snapshot(&mut self, frame: &TrackingFrame, now: f64, solve_micros: f64) {
         let mut trackers = self.hub.as_ref().map(|h| h.views(now)).unwrap_or_default();
-        let profile = self.core.export_profile();
-        for t in &mut trackers {
-            t.role = profile
-                .assignments
-                .iter()
-                .find(|a| a.sensor_id == t.id)
-                .map(|a| role_name(a.role));
-        }
+        let assignments =
+            snapshot_assignments(self.core.export_profile().assignments, &mut trackers);
         let indices: BTreeMap<_, _> = frame
             .joints
             .iter()
@@ -2673,9 +2819,7 @@ impl Worker {
                 .is_some_and(|a| a.valid && now - a.received_at_secs < 0.25)
         };
         let recovery = match &frame.recovery {
-            tracking_core::RecoveryState::Idle => {
-                "Stand neutral and face forward with your torso before requesting recovery.".into()
-            }
+            tracking_core::RecoveryState::Idle => String::new(),
             tracking_core::RecoveryState::Pending { blocked_reason, .. } => format!(
                 "Waiting: {}",
                 blocked_reason.as_deref().unwrap_or("hold neutral still")
@@ -2706,9 +2850,13 @@ impl Worker {
         let calibration_request = self.calibration_view(now);
         let request_phase = calibration_request.phase;
         let (latency_p50, latency_p95) = self.stats.latency_percentiles();
+        let receiver_available = self
+            .hub
+            .as_ref()
+            .is_some_and(TrackerHub::receiver_available);
         let status = if active_calibration_phase(calibration_request.phase) {
             calibration_request.message.clone()
-        } else if self.hub.is_none() {
+        } else if !receiver_available {
             "Tracker receiver unavailable".into()
         } else if trackers.is_empty() {
             "Waiting for Wi-Fi tracker packets on UDP 6969".into()
@@ -2728,7 +2876,7 @@ impl Worker {
                 "Live calibration shown as desktop preview (Desktop only ignores the headset)"
                     .into()
             } else if frame.live_anchor {
-                "Live calibrated tracking".into()
+                "Calibration complete. Headset pose is current.".into()
             } else {
                 "Live calibration kept; waiting for a fresh SteamVR headset pose".into()
             }
@@ -2740,14 +2888,19 @@ impl Worker {
                 .unwrap_or_else(|| "Assign trackers, then capture neutral pose".into())
         };
         let publish_state = self.publish_state(frame, now);
-        let mode_status = output_mode::mode_status(
-            self.output_mode,
-            self.presence.present(),
-            &publish_state,
-            self.sink,
-        );
+        let mode_status = if let Some(failure) = self.output_failure {
+            failure.mode_status().into()
+        } else {
+            output_mode::mode_status(
+                self.output_mode,
+                self.presence.present(),
+                &publish_state,
+                self.sink,
+            )
+        };
         let snapshot = Snapshot {
             trackers,
+            assignments,
             joints: frame
                 .joints
                 .iter()
@@ -2778,6 +2931,7 @@ impl Worker {
                 .collect(),
             messages: self.messages.clone(),
             status,
+            receiver_available,
             calibrated: frame.calibration.calibrated,
             calibration_request,
             calibration_request_kind: self.calibration_request_kind,
@@ -2803,6 +2957,8 @@ impl Worker {
                     forward_degrees: mount.values.forward_degrees,
                     physical_degrees_xyz: mount.values.physical_degrees_xyz,
                     confirmed: mount.confirmed,
+                    can_adjust: self.core.can_adjust_manual_mount(mount.role),
+                    required_for_neutral: self.core.required_for_neutral(mount.role),
                     can_undo: mount.can_undo,
                 })
                 .collect(),
@@ -2823,12 +2979,18 @@ impl Worker {
             }),
             output_mode: self.output_mode,
             output_sink: self.sink,
+            output_error: self.output_failure.map(OutputFailure::detail),
             mode_status,
             alignment_status: self.alignment_status.clone(),
             desktop_session: self.desktop_session(),
             auto_eye_height: self.auto_eye_height,
             experimental_correction: self.core.config().enable_joint_yaw_correction,
             recovery,
+            can_undo_recovery: self.core.can_undo_recovery(),
+            recovery_pending: matches!(
+                frame.recovery,
+                tracking_core::RecoveryState::Pending { .. }
+            ),
             correction,
             recording: self.recording.clone(),
             uptime_seconds: now,
@@ -2852,6 +3014,7 @@ impl Worker {
             sequence_out_of_order: self.hub.as_ref().map_or(0, |h| h.sequence_out_of_order),
             transport_resets: self.hub.as_ref().map_or(0, |h| h.transport_resets),
             profile_path: self.profile_path.display().to_string(),
+            profile_locked: self.profile_locked,
             height_m: self.core.config().anthropometrics.standing_eye_height_m,
             gesture_enabled: self.gesture,
             estimator_settings: self.estimator,
@@ -3089,6 +3252,62 @@ mod worker_loop_tests {
     use super::*;
 
     #[test]
+    fn output_failures_follow_the_selected_sink_and_clear_after_a_steamvr_retry() {
+        use io::ErrorKind::{AddrInUse, WouldBlock};
+        let failed = Err(io::Error::from(WouldBlock));
+        let bridge = OutputFailure::latest(OutputSink::SteamVr, None, None, Err(AddrInUse));
+        assert_eq!(bridge, Some(OutputFailure::SteamVrUnavailable));
+        let send =
+            OutputFailure::latest(OutputSink::SteamVr, bridge, Some(&failed), Err(AddrInUse));
+        assert_eq!(send, Some(OutputFailure::SteamVrSend(WouldBlock)));
+        assert_eq!(send.unwrap().mode_status(), "Local SteamVR output failed");
+        assert_eq!(
+            OutputFailure::latest(OutputSink::SteamVr, send, Some(&Ok(32)), Err(AddrInUse)),
+            None
+        );
+        // SteamVR invalidations still run while OSC or no output is selected.
+        assert_eq!(
+            OutputFailure::latest(
+                OutputSink::Osc,
+                send,
+                Some(&failed),
+                Ok(OscBatch::default())
+            ),
+            None
+        );
+        let bind = OutputFailure::latest(OutputSink::Osc, send, Some(&failed), Err(AddrInUse));
+        assert_eq!(bind, Some(OutputFailure::OscBind(AddrInUse)));
+        assert_eq!(bind.unwrap().mode_status(), "Local OSC output failed");
+        assert_eq!(
+            OutputFailure::latest(OutputSink::Off, bind, Some(&failed), Err(AddrInUse)),
+            None
+        );
+    }
+
+    #[test]
+    fn osc_failure_survives_later_components_and_skipped_frames_until_a_clean_retry() {
+        use io::ErrorKind::{PermissionDenied, WouldBlock};
+        let mut batch = OscBatch::default();
+        batch.record(Ok(32));
+        batch.record(Err(io::Error::from(WouldBlock)));
+        batch.record(Err(io::Error::from(PermissionDenied)));
+        batch.record(Ok(32));
+        let failed = OutputFailure::latest(OutputSink::Osc, None, None, Ok(batch));
+        assert_eq!(failed, Some(OutputFailure::OscSend(PermissionDenied)));
+        assert_eq!(
+            OutputFailure::latest(OutputSink::Osc, failed, None, Ok(OscBatch::default())),
+            failed
+        );
+        let mut retry = OscBatch::default();
+        retry.record(Ok(32));
+        retry.record(Ok(32));
+        assert_eq!(
+            OutputFailure::latest(OutputSink::Osc, failed, None, Ok(retry)),
+            None
+        );
+    }
+
+    #[test]
     fn pacing_solves_on_new_data_at_most_250_hz_and_at_least_100_hz() {
         assert!(solve_due(0.0, None, false));
         // New data before 4 ms waits; after 4 ms solves.
@@ -3160,16 +3379,121 @@ mod worker_loop_tests {
     }
 
     #[test]
+    fn snapshot_keeps_offline_roles_and_matches_extension_sensors_by_full_id() {
+        let mut core = TrackingCore::new(TrackingConfig::default()).unwrap();
+        core.set_assignments(vec![
+            RoleAssignment {
+                role: Role::LeftCalf,
+                sensor_id: "device/0".into(),
+            },
+            RoleAssignment {
+                role: Role::LeftFoot,
+                sensor_id: "device/1".into(),
+            },
+        ])
+        .unwrap();
+        let profile = core.export_profile();
+        let mut restored = TrackingCore::new(TrackingConfig::default()).unwrap();
+        restored.restore_profile(profile).unwrap();
+        let saved = snapshot_assignments(restored.export_profile().assignments, &mut []);
+        assert_eq!(saved["left_calf"], "device/0");
+        assert_eq!(saved["left_foot"], "device/1");
+        let mut observed = [
+            TrackerView {
+                id: "other/0".into(),
+                ..Default::default()
+            },
+            TrackerView {
+                id: "device/1".into(),
+                ..Default::default()
+            },
+        ];
+        let partial = snapshot_assignments(restored.export_profile().assignments, &mut observed);
+        assert_eq!(partial, saved);
+        assert_eq!(observed[0].role, None);
+        assert_eq!(observed[1].role.as_deref(), Some("left_foot"));
+        assert!(snapshot_assignments(Vec::new(), &mut observed).is_empty());
+        assert_eq!(observed[1].role, None);
+    }
+
+    #[test]
+    fn delayed_torso_gesture_cannot_survive_reassignment() {
+        for (id, role) in [
+            ("unit/1", Some("left_foot")),
+            ("unit/1", Some("hip")),
+            ("unit/1", None),
+            ("other/0", Some("chest")),
+        ] {
+            let (mut core, mut taps) = pending_torso_gesture();
+            apply_tracker_assignment(&mut core, &mut taps, id.into(), role).unwrap();
+            assert!(taps.poll(3.).is_empty(), "{id} -> {role:?}");
+        }
+    }
+
+    #[test]
+    fn delayed_torso_gesture_cannot_survive_device_restart() {
+        let (core, mut taps) = pending_torso_gesture();
+        let assignments = core.export_profile().assignments;
+        assert!(reset_restarted_taps(
+            &["unit".into()],
+            &assignments,
+            &mut taps
+        ));
+        assert!(taps.poll(3.).is_empty());
+    }
+
+    #[test]
+    fn unrelated_or_rejected_changes_preserve_the_pending_torso_gesture() {
+        let (mut core, mut taps) = pending_torso_gesture();
+        apply_tracker_assignment(&mut core, &mut taps, "unit/1".into(), Some("chest")).unwrap();
+        apply_tracker_assignment(&mut core, &mut taps, "other/0".into(), Some("hip")).unwrap();
+        assert!(apply_tracker_assignment(&mut core, &mut taps, "".into(), Some("chest")).is_err());
+        assert!(
+            apply_tracker_assignment(&mut core, &mut taps, "unit/1".into(), Some("unknown"))
+                .is_err()
+        );
+        let assignments = core.export_profile().assignments;
+        assert!(
+            assignments
+                .iter()
+                .any(|a| a.sensor_id == "unit/1" && a.role == Role::Chest)
+        );
+        assert!(reset_restarted_taps(
+            &["other".into()],
+            &assignments,
+            &mut taps
+        ));
+        assert!(matches!(
+            taps.poll(3.).as_slice(),
+            [TapVerdict::Gesture(event)] if event.gesture == TapGesture::Triple && event.tracker == "unit/1"
+        ));
+    }
+
+    fn pending_torso_gesture() -> (TrackingCore, TapRecognizer) {
+        let mut core = TrackingCore::new(TrackingConfig::default()).unwrap();
+        let mut taps = TapRecognizer::default();
+        apply_tracker_assignment(&mut core, &mut taps, "unit/1".into(), Some("chest")).unwrap();
+        for at in [1., 1.4, 1.8] {
+            let impulse = 2. * taps.config().impulse_mps2;
+            taps.sample("unit/1", true, at, [impulse, 0., 0.], [0., 0., 0., 1.]);
+            taps.sample("unit/1", true, at + 0.02, [0.; 3], [0., 0., 0., 1.]);
+        }
+        assert!(taps.poll(2.).is_empty());
+        (core, taps)
+    }
+
+    #[test]
     fn only_reconnects_of_assigned_trackers_void_calibration() {
+        let mut taps = TapRecognizer::default();
         let assignments = vec![RoleAssignment {
             sensor_id: "aa:bb/0".into(),
             role: Role::Hip,
         }];
-        assert!(!reconnect_affects_assignment(&[], &assignments));
+        assert!(!reset_restarted_taps(&[], &assignments, &mut taps));
         for (identity, affected) in [("cc:dd", false), ("aa:b", false), ("aa:bb", true)] {
             let identities = [identity.to_owned()];
             assert_eq!(
-                reconnect_affects_assignment(&identities, &assignments),
+                reset_restarted_taps(&identities, &assignments, &mut taps),
                 affected
             );
         }
@@ -3519,7 +3843,11 @@ mod worker_loop_tests {
                 text += &line(&Record::AlignToHeadset { at });
                 state.preview_calibration = false;
             }
-            sinks.push((tick, output_sink(mode, &state), frame.preview_only));
+            sinks.push((
+                tick,
+                output_sink(mode, presence.present(), &state),
+                frame.preview_only,
+            ));
             last = Some(frame);
         }
         let last = last.unwrap();

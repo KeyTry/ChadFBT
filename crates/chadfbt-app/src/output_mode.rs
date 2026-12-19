@@ -71,18 +71,24 @@ pub struct HeadsetPresence {
 impl HeadsetPresence {
     /// `usable_height`: the standing height of a fresh, valid headset pose.
     pub fn observe(&mut self, now: f64, usable_height: Option<f32>, eye_height: f32) {
-        if let Some(height) = usable_height.filter(|h| h.is_finite()) {
-            if self.present || height >= eye_height - WORN_BELOW_EYE_M {
-                self.present = true;
-                self.last_usable_at = Some(now);
-            }
+        if !now.is_finite() || now < 0. {
+            *self = Self::default();
             return;
         }
+        // A pause can skip all the frames that would have reported a loss.
+        // Establish continuity before accepting a seated-height sample.
         if self
             .last_usable_at
             .is_none_or(|at| now < at || now - at > HEADSET_LOST_SECS)
         {
             self.present = false;
+            self.last_usable_at = None;
+        }
+        if let Some(height) = usable_height.filter(|h| h.is_finite())
+            && (self.present || height >= eye_height - WORN_BELOW_EYE_M)
+        {
+            self.present = true;
+            self.last_usable_at = Some(now);
         }
     }
 
@@ -130,8 +136,10 @@ impl PublishState {
     }
 }
 
-pub fn output_sink(mode: OutputMode, state: &PublishState) -> OutputSink {
-    if !state.live_ready() {
+pub fn output_sink(mode: OutputMode, headset_present: bool, state: &PublishState) -> OutputSink {
+    // A low, fresh anchor can be available while Auto is still in desktop
+    // preview. A retained live calibration alone must never publish it.
+    if desktop_session(mode, headset_present) || !state.live_ready() {
         return OutputSink::Off;
     }
     match mode {
@@ -173,12 +181,12 @@ pub fn mode_status(
         "SteamVR"
     };
     match sink {
-        OutputSink::SteamVr | OutputSink::Osc => return format!("{name}: live in {target}"),
+        OutputSink::SteamVr | OutputSink::Osc => return format!("{name}: routing to {target}"),
         OutputSink::Off => {}
     }
     if !headset_present {
         return if mode == OutputMode::Auto {
-            "Auto: desktop preview (no headset)".into()
+            "Auto · Desktop preview until the headset is worn".into()
         } else {
             format!("{name}: waiting for a headset")
         };
@@ -232,10 +240,32 @@ mod tests {
         // Back: live again, with no user action.
         presence.observe(60.0, Some(1.64), eye);
         assert!(presence.present());
-        assert_eq!(output_sink(OutputMode::Auto, &live()), OutputSink::SteamVr);
+        assert_eq!(
+            output_sink(OutputMode::Auto, true, &live()),
+            OutputSink::SteamVr
+        );
         // A clock step backwards never keeps a stale presence.
         presence.observe(10.0, None, eye);
         assert!(!presence.present());
+    }
+
+    #[test]
+    fn a_low_headset_after_a_gap_cannot_publish_from_auto_preview() {
+        for observe_gap in [false, true] {
+            let mut presence = HeadsetPresence::default();
+            let sink = |p: &HeadsetPresence| output_sink(OutputMode::Auto, p.present(), &live());
+            presence.observe(0., Some(1.5), 1.5);
+            presence.observe(1., Some(0.8), 1.5);
+            assert_eq!(sink(&presence), OutputSink::SteamVr, "seated session");
+            if observe_gap {
+                presence.observe(5., None, 1.5);
+            }
+            presence.observe(6., Some(0.8), 1.5);
+            assert!(desktop_session(OutputMode::Auto, presence.present()));
+            assert_eq!(sink(&presence), OutputSink::Off, "low pose after loss");
+            presence.observe(7., Some(1.5), 1.5);
+            assert_eq!(sink(&presence), OutputSink::SteamVr, "headset worn again");
+        }
     }
 
     #[test]
@@ -282,21 +312,24 @@ mod tests {
             ];
             for state in blocked {
                 assert_eq!(
-                    output_sink(mode, &state),
+                    output_sink(mode, true, &state),
                     OutputSink::Off,
                     "{mode:?} {state:?}"
                 );
             }
         }
-        assert_eq!(output_sink(OutputMode::Auto, &live()), OutputSink::SteamVr);
         assert_eq!(
-            output_sink(OutputMode::SteamVr, &live()),
+            output_sink(OutputMode::Auto, true, &live()),
+            OutputSink::SteamVr
+        );
+        assert_eq!(
+            output_sink(OutputMode::SteamVr, true, &live()),
             OutputSink::SteamVr
         );
         // OSC and SteamVR are exclusive: one sink per mode.
-        assert_eq!(output_sink(OutputMode::Osc, &live()), OutputSink::Osc);
+        assert_eq!(output_sink(OutputMode::Osc, true, &live()), OutputSink::Osc);
         assert_eq!(
-            output_sink(OutputMode::DesktopOnly, &live()),
+            output_sink(OutputMode::DesktopOnly, true, &live()),
             OutputSink::Off
         );
     }
@@ -341,11 +374,11 @@ mod tests {
             ..live()
         };
         let status = |mode, present, state: PublishState| {
-            mode_status(mode, present, &state, output_sink(mode, &state))
+            mode_status(mode, present, &state, output_sink(mode, present, &state))
         };
         assert_eq!(
             status(OutputMode::Auto, true, live()),
-            "Auto: live in SteamVR"
+            "Auto: routing to SteamVR"
         );
         assert_eq!(
             status(
@@ -356,7 +389,7 @@ mod tests {
                     ..live()
                 }
             ),
-            "Auto: desktop preview (no headset)"
+            "Auto · Desktop preview until the headset is worn"
         );
         assert_eq!(
             status(OutputMode::Auto, true, preview),
@@ -364,7 +397,7 @@ mod tests {
         );
         assert_eq!(
             status(OutputMode::Osc, true, live()),
-            "VRChat OSC: live in VRChat OSC"
+            "VRChat OSC: routing to VRChat OSC"
         );
         assert!(status(OutputMode::SteamVr, false, preview).contains("waiting for a headset"));
         assert!(status(OutputMode::DesktopOnly, true, live()).starts_with("Desktop only"));

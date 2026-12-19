@@ -96,42 +96,49 @@ impl TrackingCore {
             .collect()
     }
 
+    /// A preserved mount may still drive tracking after an assignment change,
+    /// even when its neutral reference is no longer available for edits.
+    pub fn can_adjust_manual_mount(&self, role: Role) -> bool {
+        self.manual_mount_state(role).is_ok()
+    }
+
+    fn manual_mount_state(&self, role: Role) -> Result<ManualMountState, &'static str> {
+        if !self.calibrated {
+            return Err("Capture neutral before manually adjusting tracker mounting");
+        }
+        if let Some(state) = self.manual_mounts.get(&role) {
+            return Ok(*state);
+        }
+        let neutral = self
+            .neutral_reference
+            .as_ref()
+            .and_then(|reference| reference.orientations.get(&role))
+            .ok_or("Selected tracker needs a neutral reference")?;
+        if self.assignments.get(&role) != Some(&neutral.0) {
+            return Err("Selected tracker assignment changed; capture neutral again");
+        }
+        Ok(ManualMountState {
+            base_mount: *self
+                .mounting
+                .get(&role)
+                .ok_or("Selected tracker has no mounting reference")?,
+            base_alignment: self.heading_alignment.get(&role).copied().unwrap_or(0.),
+            base_confirmed: self.functional_roles.contains(&role) && self.direction_session_valid,
+            neutral: neutral.1,
+            values: ManualMountValues::default(),
+            previous: None,
+        })
+    }
+
     pub fn set_manual_mount(
         &mut self,
         role: Role,
         values: ManualMountValues,
     ) -> Result<(), CoreError> {
         validate(values)?;
-        if !self.calibrated {
-            return Err(CoreError(
-                "Capture neutral before manually adjusting tracker mounting".into(),
-            ));
-        }
-        let mut state = if let Some(state) = self.manual_mounts.get(&role) {
-            *state
-        } else {
-            let neutral = self
-                .neutral_reference
-                .as_ref()
-                .and_then(|reference| reference.orientations.get(&role))
-                .ok_or_else(|| CoreError("Selected tracker needs a neutral reference".into()))?;
-            if self.assignments.get(&role) != Some(&neutral.0) {
-                return Err(CoreError(
-                    "Selected tracker assignment changed; capture neutral again".into(),
-                ));
-            }
-            ManualMountState {
-                base_mount: *self.mounting.get(&role).ok_or_else(|| {
-                    CoreError("Selected tracker has no mounting reference".into())
-                })?,
-                base_alignment: self.heading_alignment.get(&role).copied().unwrap_or(0.),
-                base_confirmed: self.functional_roles.contains(&role)
-                    && self.direction_session_valid,
-                neutral: neutral.1,
-                values: ManualMountValues::default(),
-                previous: None,
-            }
-        };
+        let mut state = self
+            .manual_mount_state(role)
+            .map_err(|message| CoreError(message.into()))?;
         if values == state.values {
             return Ok(());
         }
@@ -257,10 +264,10 @@ impl TrackingCore {
 mod tests {
     use super::*;
     use glam::Vec3;
-    fn neutral_core() -> TrackingCore {
-        let mut core = TrackingCore::new(crate::TrackingConfig::default()).unwrap();
+
+    fn assign(core: &mut TrackingCore, roles: &[Role]) {
         core.set_assignments(
-            Role::CORE
+            roles
                 .iter()
                 .map(|role| crate::RoleAssignment {
                     sensor_id: format!("manual-{role:?}"),
@@ -269,11 +276,25 @@ mod tests {
                 .collect(),
         )
         .unwrap();
+    }
+
+    fn neutral_core() -> TrackingCore {
+        let mut core = TrackingCore::new(crate::TrackingConfig::default()).unwrap();
+        assign(&mut core, &Role::CORE);
+        capture_neutral(&mut core, &Role::CORE, 1.).unwrap();
+        core
+    }
+
+    fn capture_neutral(
+        core: &mut TrackingCore,
+        reporting: &[Role],
+        now: f64,
+    ) -> Result<(), CoreError> {
         for step in 0..=100 {
-            for role in Role::CORE {
+            for role in reporting {
                 core.ingest(crate::SensorSample {
                     id: format!("manual-{role:?}"),
-                    received_at_secs: f64::from(step) / 100.,
+                    received_at_secs: now - 1. + f64::from(step) / 100.,
                     orientation_xyzw: Quat::IDENTITY.to_array(),
                     acceleration_mps2: Some([0.; 3]),
                     provenance: crate::SensorProvenance::Measured,
@@ -281,10 +302,90 @@ mod tests {
                 .unwrap();
             }
         }
-        core.calibrate_neutral(1., &crate::Anchors::default(), true)
-            .unwrap();
-        core
+        core.calibrate_neutral(now, &crate::Anchors::default(), true)
     }
+
+    #[test]
+    fn optional_assignment_keeps_core_mounts_but_blocks_edits_until_new_neutral() {
+        let mut core = neutral_core();
+        let edit = ManualMountValues {
+            forward_degrees: 30.,
+            ..Default::default()
+        };
+        assert!(core.can_adjust_manual_mount(Role::Chest));
+        core.set_manual_mount(Role::Chest, edit).unwrap();
+        assert!(core.can_adjust_manual_mount(Role::Chest));
+        let mount = core.mounting[&Role::Chest];
+        let mut roles = Role::CORE.to_vec();
+        roles.push(Role::LeftFoot);
+        assign(&mut core, &roles);
+
+        assert!(core.calibrated);
+        assert_eq!(core.mounting[&Role::Chest], mount);
+        assert!(!core.can_adjust_manual_mount(Role::Chest));
+        assert!(!core.can_adjust_manual_mount(Role::Hip));
+        assert!(core.set_manual_mount(Role::Chest, edit).is_err());
+        assert_eq!(core.mounting[&Role::Chest], mount);
+
+        capture_neutral(&mut core, &Role::CORE, 2.).unwrap();
+        assert!(core.can_adjust_manual_mount(Role::Chest));
+        assert!(!core.can_adjust_manual_mount(Role::LeftFoot));
+        core.set_manual_mount(Role::Chest, edit).unwrap();
+    }
+
+    #[test]
+    fn stale_certified_foot_rejects_neutral_without_losing_mounts_on_rejoin() {
+        let mut core = TrackingCore::new(crate::TrackingConfig::default()).unwrap();
+        let mut roles = Role::CORE.to_vec();
+        roles.push(Role::LeftFoot);
+        assign(&mut core, &roles);
+        capture_neutral(&mut core, &roles, 1.).unwrap();
+        for role in &roles {
+            core.confirm_manual_mount(*role).unwrap();
+        }
+        assert!(core.direction_certified_optional(Role::LeftFoot));
+        let mounts = core.mounting.clone();
+
+        // A certified optional sensor must be checked, unlike an unsolved one.
+        let error = capture_neutral(&mut core, &Role::CORE, 2.).unwrap_err();
+        assert!(error.0.contains("LeftFoot"));
+        assert!(core.direction_calibrated());
+        assert_eq!(core.mounting, mounts);
+        assert!(!core.segment(Role::LeftFoot, 2.).valid);
+
+        capture_neutral(&mut core, &roles, 3.).unwrap();
+        assert!(core.direction_calibrated());
+        assert_eq!(core.mounting, mounts);
+        assert!(core.can_adjust_manual_mount(Role::LeftFoot));
+        assert!(core.direction_certified_optional(Role::LeftFoot));
+        assert!(core.segment(Role::LeftFoot, 3.).valid);
+    }
+
+    #[test]
+    fn saved_optional_mount_requires_a_reading_even_before_session_confirmation() {
+        let mut core = TrackingCore::new(crate::TrackingConfig::default()).unwrap();
+        let mut roles = Role::CORE.to_vec();
+        roles.push(Role::LeftFoot);
+        assign(&mut core, &roles);
+        capture_neutral(&mut core, &roles, 1.).unwrap();
+        assert!(core.required_for_neutral(Role::Chest));
+        assert!(!core.required_for_neutral(Role::LeftFoot));
+        for role in &roles {
+            core.confirm_manual_mount(*role).unwrap();
+        }
+
+        let mut restored = TrackingCore::new(crate::TrackingConfig::default()).unwrap();
+        restored.restore_profile(core.export_profile()).unwrap();
+        assert!(restored.required_for_neutral(Role::LeftFoot));
+        assert!(!restored.direction_certified_optional(Role::LeftFoot));
+        assert!(!restored.can_adjust_manual_mount(Role::LeftFoot));
+        let error = capture_neutral(&mut restored, &Role::CORE, 2.).unwrap_err();
+        assert!(error.0.contains("LeftFoot"));
+        capture_neutral(&mut restored, &roles, 3.).unwrap();
+        assert!(restored.can_adjust_manual_mount(Role::LeftFoot));
+        assert!(!restored.required_for_neutral(Role::LeftFoot));
+    }
+
     #[test]
     fn manual_edits_require_confirmation_and_undo_restores_previous_certification_and_yaw() {
         let mut core = neutral_core();
