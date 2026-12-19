@@ -28,6 +28,15 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Driver build failed' }
     if ($DebugBuild) { & $cargo build -p chadfbt } else { & $cargo build --release --target x86_64-pc-windows-msvc -p chadfbt }
     if ($LASTEXITCODE -ne 0) { throw 'Rust application build failed' }
+    if (-not $DebugBuild) {
+        # A release launched directly from the build tree uses the same layout
+        # as the portable bundle, with no absolute path to the builder's helper.
+        $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+        $release = Join-Path $target 'x86_64-pc-windows-msvc\release'
+        foreach ($file in @('driver\build\chadfbt-anchors.exe', 'driver\build\openvr_api.dll', 'driver\chadfbt.vrmanifest')) {
+            Copy-Item -LiteralPath (Join-Path $root $file) -Destination $release -Force
+        }
+    }
 } finally {
     $env:RUSTFLAGS = $oldFlags
     $env:CARGO_ENCODED_RUSTFLAGS = $oldEncodedFlags

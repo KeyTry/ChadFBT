@@ -883,12 +883,15 @@ fn preserve_unusable_profile(path: &Path) -> io::Result<PathBuf> {
 }
 
 fn anchor_helper_path() -> Option<PathBuf> {
-    let exe = std::env::current_exe().unwrap_or_default();
+    let exe = std::env::current_exe().ok()?;
     let candidates = [
         exe.with_file_name("chadfbt-anchors.exe"),
+        // A release must never embed or run a helper from the builder's checkout.
+        // Keep the source-tree fallback only for local debug runs via Cargo.
+        #[cfg(debug_assertions)]
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../driver/build/chadfbt-anchors.exe"),
     ];
-    candidates.into_iter().find(|p| p.exists())
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 /// Helper flag for SteamVR role assignment: `--assign-all-roles` when elbows
