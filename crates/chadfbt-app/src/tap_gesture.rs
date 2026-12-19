@@ -36,7 +36,7 @@ pub struct TapEvent {
 /// What a recognised gesture does (pure policy, see `gesture_action`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GestureAction {
-    /// Start "Calibrate by movement" exactly as the Setup button does.
+    /// Start "Calibrate by movement" exactly as the Overview button does.
     StartMovementCalibration,
     /// Cancel the running calibration.
     CancelCalibration,
@@ -274,6 +274,18 @@ impl TapRecognizer {
         self.trackers.clear();
         self.sequences.clear();
         self.cooldown_until = 0.0;
+    }
+
+    /// Discard this sensor's sequence and any unfinished impulse. Keep the
+    /// global cooldown and motion evidence used to check other trackers' taps.
+    pub fn reset_tracker(&mut self, id: &str) {
+        self.sequences.remove(id);
+        if let Some(state) = self.trackers.get_mut(id) {
+            *state = TrackerState {
+                history: std::mem::take(&mut state.history),
+                ..Default::default()
+            };
+        }
     }
 
     /// Feeds one measured sample. `torso` marks the chest/hip trackers whose
@@ -1005,6 +1017,32 @@ mod tests {
         r.sample(CHEST, true, 1.02, [0.0; 3], [0.0; 4]);
         assert!(r.poll(5.0).is_empty());
         assert!(r.poll(f64::NAN).is_empty());
+    }
+
+    #[test]
+    fn resetting_a_tracker_discards_silent_impulses_but_keeps_the_global_cooldown() {
+        let mut taps = TapRecognizer::default();
+        let impulse = [0.0, 0.0, -2.0 * taps.config().impulse_mps2];
+        let orientation = Quat::IDENTITY.to_array();
+        for at in [1.0, 1.25] {
+            taps.sample(CHEST, true, at, impulse, orientation);
+        }
+        // The final impulse still awaits a quiet sample or a poll timeout.
+        taps.reset_tracker(CHEST);
+        assert!(taps.poll(2.0).is_empty());
+
+        for at in [3.0, 3.25] {
+            taps.sample(CHEST, true, at, impulse, orientation);
+        }
+        assert!(matches!(
+            taps.poll(4.0).as_slice(),
+            [TapVerdict::Gesture(event)] if event.gesture == TapGesture::Double
+        ));
+        taps.reset_tracker(CHEST);
+        for at in [4.25, 4.5] {
+            taps.sample(HIP, true, at, impulse, orientation);
+        }
+        assert!(taps.poll(5.25).is_empty());
     }
 
     #[test]

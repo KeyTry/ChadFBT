@@ -9,6 +9,7 @@ tracker-protocol = { path = "../tracker-protocol" }
 tracking-core = { path = "../tracking-core" }
 steamvr-bridge = { path = "../steamvr-bridge" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+lucide-icons = "=1.39.0"
 tray-icon = "0.26.1"
 glam = "0.30"
 serde = { version = "1", features = ["derive"] }

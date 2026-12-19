@@ -60,6 +60,10 @@ pub struct TrackerView {
     pub hz: f32,
     pub age_seconds: f32,
     pub packets: u64,
+    /// Advances on the first measured rotation of a new valid stream. A
+    /// reconnect can start and finish between consecutive UI snapshots.
+    #[serde(skip)]
+    pub measurement_epoch: u64,
     /// Current eligibility includes clearly labeled experimental firmware-held evidence.
     #[serde(default)]
     pub eligible_for_calibration: bool,
@@ -108,6 +112,8 @@ pub struct ManualMountView {
     pub forward_degrees: f32,
     pub physical_degrees_xyz: [f32; 3],
     pub confirmed: bool,
+    #[serde(default)]
+    pub can_adjust: bool,
     pub can_undo: bool,
 }
 
@@ -122,7 +128,7 @@ pub enum CalibrationRequestKind {
     MotionPose,
 }
 
-/// Which direction calibration the Setup page offers first; persisted.
+/// Which direction calibration Overview offers first, persisted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CalibrationMethod {
@@ -216,11 +222,18 @@ impl Default for EstimatorSettings {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Snapshot {
     pub trackers: Vec<TrackerView>,
+    /// Body role to sensor ID, including saved trackers not seen this session.
+    /// Keep offline identities local to the UI, out of serialized diagnostics.
+    #[serde(skip)]
+    pub assignments: std::collections::BTreeMap<String, String>,
     pub joints: Vec<JointView>,
     pub bones: Vec<[usize; 2]>,
     pub targets: Vec<TargetView>,
     pub messages: Vec<String>,
     pub status: String,
+    /// The UDP socket was bound and the receiver has not stopped.
+    #[serde(default)]
+    pub receiver_available: bool,
     pub calibrated: bool,
     #[serde(default)]
     pub calibration_request: crate::calibration_request::CalibrationRequestView,
@@ -263,10 +276,14 @@ pub struct Snapshot {
     /// Persisted output mode (Auto, SteamVR, VRChat OSC, Desktop only).
     #[serde(default)]
     pub output_mode: crate::output_mode::OutputMode,
-    /// Where valid live targets are being sent right now.
+    /// Selected destination for this frame's valid live targets.
     #[serde(default)]
     pub output_sink: crate::output_mode::OutputSink,
-    /// What the output mode is currently doing, e.g. "Auto: live in SteamVR".
+    /// Latest local bind or send failure for the active sink. A successful
+    /// datagram send provides no evidence of receipt by the destination.
+    #[serde(skip)]
+    pub output_error: Option<String>,
+    /// What the output mode is currently doing, e.g. "Auto: routing to SteamVR".
     #[serde(default)]
     pub mode_status: String,
     /// Why a desktop calibration is not yet aligned to the headset (empty
@@ -282,6 +299,10 @@ pub struct Snapshot {
     pub auto_eye_height: bool,
     pub experimental_correction: bool,
     pub recovery: String,
+    #[serde(default)]
+    pub can_undo_recovery: bool,
+    #[serde(default)]
+    pub recovery_pending: bool,
     pub correction: String,
     pub recording: Option<String>,
     pub uptime_seconds: f64,
@@ -315,6 +336,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub transport_resets: u64,
     pub profile_path: String,
+    /// An unreadable profile is protected from overwrite for this session.
+    #[serde(default)]
+    pub profile_locked: bool,
     pub height_m: f32,
     pub gesture_enabled: bool,
     /// Current estimator switches.
@@ -349,6 +373,15 @@ pub struct Snapshot {
     /// Last recognised or ignored tap sequence and what it did.
     #[serde(default)]
     pub gesture_status: String,
+}
+
+impl Snapshot {
+    /// The headset can be visible in Desktop only, but the worker ignores it.
+    /// Freshness and the standing range are checked again after the countdown.
+    pub fn can_capture_height(&self) -> bool {
+        !self.output_mode.ignores_headset()
+            && self.hmd_standing_height_m.is_some_and(f32::is_finite)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -493,6 +526,64 @@ impl AppHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_manual_mount_views_default_to_read_only() {
+        let mount: ManualMountView = serde_json::from_str(
+            r#"{"role":"chest","forward_degrees":0,"physical_degrees_xyz":[0,0,0],"confirmed":true,"can_undo":false}"#,
+        )
+        .unwrap();
+        assert!(!mount.can_adjust);
+        assert!(mount.confirmed);
+    }
+
+    #[test]
+    fn height_capture_needs_a_usable_headset_and_a_mode_that_uses_it() {
+        use crate::output_mode::OutputMode;
+        let mut snapshot = Snapshot {
+            hmd_connected: true,
+            ..Default::default()
+        };
+        for mode in OutputMode::ALL {
+            snapshot.output_mode = mode;
+            for height in [None, Some(f32::NAN), Some(f32::INFINITY)] {
+                snapshot.hmd_standing_height_m = height;
+                assert!(!snapshot.can_capture_height());
+            }
+            snapshot.hmd_standing_height_m = Some(1.5);
+            assert_eq!(
+                snapshot.can_capture_height(),
+                mode != OutputMode::DesktopOnly
+            );
+        }
+    }
+
+    #[test]
+    fn local_output_error_details_stay_out_of_diagnostic_snapshots() {
+        let snapshot = Snapshot {
+            output_error: Some("Synthetic send failure".into()),
+            mode_status: "Local OSC output failed".into(),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert!(json.get("output_error").is_none());
+        let restored: Snapshot = serde_json::from_value(json).unwrap();
+        assert!(restored.output_error.is_none());
+        assert_eq!(restored.mode_status, snapshot.mode_status);
+    }
+
+    #[test]
+    fn offline_assignment_ids_stay_out_of_snapshot_exports() {
+        let mut snapshot = Snapshot::default();
+        snapshot
+            .assignments
+            .insert("chest".into(), "offline/0".into());
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert!(!json.contains("offline/0"));
+        let restored: Snapshot = serde_json::from_str(&json).unwrap();
+        assert!(restored.assignments.is_empty());
+    }
+
     #[test]
     fn role_table_matches_the_core_role_names() {
         assert_eq!(ROLES.len(), Role::ALL.len());

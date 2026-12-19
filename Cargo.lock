@@ -576,10 +576,11 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "chadfbt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "glam",
+ "lucide-icons",
  "serde",
  "serde_json",
  "steamvr-bridge",
@@ -1800,6 +1801,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lucide-icons"
+version = "1.39.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a964fe587d4b6043b2666726603a8a50bddabd8a11c1f1f9bf63c2645c6f16e"
 
 [[package]]
 name = "memchr"
@@ -3259,7 +3266,7 @@ version = "0.1.0"
 
 [[package]]
 name = "tracking-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "glam",
  "serde",

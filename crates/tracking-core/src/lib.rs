@@ -2330,6 +2330,11 @@ impl TrackingCore {
         self.recovery = RecoveryState::Idle;
     }
 
+    /// An unsuccessful later request need not discard a previous recovery.
+    pub fn can_undo_recovery(&self) -> bool {
+        self.recovery_undo.is_some()
+    }
+
     /// Subtracts the per-role yaw deltas the last recovery applied and restores
     /// the stance-filter corrections that recovery folded into `yaw` (preserving
     /// any stance corrections accrued since). With none accrued, the published
@@ -2788,9 +2793,11 @@ impl TrackingCore {
         self.last_solve_secs = Some(now);
         let (solve_anchors, hmd_extrapolated_secs) = self.extrapolated_anchors(anchors, now);
         let (head_live, head_position, head_rotation) = if hmd_extrapolated_secs > 0.0 {
-            self.head_pose(
-                usable_anchor(solve_anchors.hmd.as_ref(), now, self.config.stale_after_secs),
-            )
+            self.head_pose(usable_anchor(
+                solve_anchors.hmd.as_ref(),
+                now,
+                self.config.stale_after_secs,
+            ))
         } else {
             self.head_pose(raw_hmd)
         };
@@ -2859,16 +2866,8 @@ impl TrackingCore {
         // Phase A: update contacts (plus foot-IMU acceleration release) on the
         // current-frame chain BEFORE optional_heading reads `contact` and
         // `filter_active` or supplies the foot anchor for `stance.step`.
-        let prepared = self.prepare_stance_contacts(
-            now,
-            live,
-            head_sample,
-            &segments,
-            &body_chain,
-        );
-        self.optional_heading.filter_active = prepared
-            .as_ref()
-            .is_some_and(|p| p.stance_on);
+        let prepared = self.prepare_stance_contacts(now, live, head_sample, &segments, &body_chain);
+        self.optional_heading.filter_active = prepared.as_ref().is_some_and(|p| p.stance_on);
         let optional_heading =
             self.correct_optional_heading(now, dt, &solve_anchors, body_chain.neck, &mut segments);
         // Phase B: run stance heading filter (consuming fresh foot anchors and

@@ -1,6 +1,37 @@
 # Validation record
 
-Evidence collected on the user's Windows machine from November 14, 2026 onward. Dated entries separate software checks, hardware transport observations, and unverified tracking claims. The latest entry, the seated and lying investigation of November 16, records synthetic checks and one replay; worn validation of those changes is pending.
+## v0.3.0 release checks · December 19, 2026
+
+The redesigned dashboard was integrated with the v0.2.0 tracking core, driver and SteamVR helper from `develop`.
+
+- The locked, offline Rust workspace suite on Windows passed 672 tests. One opt-in speech playback test was ignored. The suite includes 42 UI tests, of which 21 exercise the interface using scripted input. All 23 tests in the identification module passed.
+- Synthetic checks cover a clear rotation with other trackers moving, ambiguous turns, a restart before confirmation, editing and cancelling eye height, movement retries, and optional feet or upper arms missing from neutral. The calibration roster separates saved assignments, usable sensor readings and confirmed directions.
+- Clippy passed for the workspace and all targets with warnings denied. Rustfmt passed on all changed Rust files. Unchanged files in the v0.2.0 base have formatting differences with the local toolchain.
+- The optimized Windows x64 build passed the native wire, receiver, tracker role and startup registration tests. The pinned OpenVR headers emit unused parameter warnings.
+- These are software checks. The combined release was not tested with worn trackers, a headset or a live VR receiver. Startup registration was tested with a stand-in. Accuracy relative to other tracking software has not been measured.
+
+## Native interface and identification · December 19, 2026
+
+### Software checks before integration with v0.2.0
+
+- The Windows Rust workspace passed 500 tests with one opt-in Windows speech playback test ignored. Formatting and Clippy with warnings denied passed. The release build ran the native wire layout, receiver and tracker role suites. The pinned OpenVR headers still issue unused parameter warnings.
+- Twenty interaction tests drive the production egui widgets with synthetic keyboard and pointer events and inspect visible labels and worker commands. They cover the daily controls at eight window sizes, height editing and cancellation, headset availability, movement retry and cancellation, assignment in either order, interrupted suggestions, manual mounting, recovery, profile protection, output status and worker failure.
+- Native offscreen WGPU renders used simulated snapshots with output disabled. The visual checks covered Overview, Trackers, calibration, Settings, manual mounting, Diagnostics, errors and compact layouts. Five additional local simulation checks exercised isolation, countdown and cancellation, delayed height, saved locations and motion at different observation rates. Captures and local harnesses stay in ignored local storage.
+- Synthetic transport and output tests cover a same-identity handshake between snapshots, battery changes without new rotations, local socket errors and retry, a headset returning at desk height, and seated tracking in a continuous session. Auto requires a worn headset before publishing after a long absence. The delivery status cannot establish that a receiving application consumed a datagram.
+
+### Identification checks
+
+The in-tree detector tests cover competing motion, noise, discontinuities and explicit confirmation. An additional local comparison replayed 14,848 pairs of generated sensor sequences through the previous detector and the revised detector. In three groups of 512 trials each, one tracker made a clear quarter turn and return with five moving neighbors, with dropped samples, or after idling. The previous detector suggested the intended tracker in 0 of those 1,536 cases. The revised detector suggested it in all 1,536. The 1,024 similar-turn and common-sway cases in the main comparison stayed ambiguous. Another 2,048 synthetic checks varied sensor restarts during capture and confirmation.
+
+These are controlled examples. Fast flicks may be missed, strong repeated vibration can look like a turn and a slower competing turn can win. Suggestions always need confirmation. The numbers describe these generated sequences only.
+
+### Live validation still needed
+
+The pre-integration portable build was also opened on Windows using an isolated profile. The empty receiver, connection help, tracker location selection, eye-height controls, persistence, tray hiding and window restoration were checked. No physical trackers were involved. Physical identification, worn calibration, headset audio and SteamVR or VRChat reception remain unverified for the redesign. The offscreen renderer cannot exercise desktop window management. These software checks establish neither anatomical accuracy nor comparative performance against SlimeVR.
+
+## Earlier validation history
+
+The following entries distinguish software checks, hardware transport observations and unverified tracking claims from November 14, 2026 onward.
 
 ## Build and environment
 

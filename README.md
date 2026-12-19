@@ -157,13 +157,26 @@ This produces a portable bundle in `dist\ChadFBT`. Register the SteamVR driver o
 `driver\registration.ps1 -Action install`, and set `steamvr.activateMultipleDrivers=true` in
 SteamVR's settings if another tracking driver is installed.
 
-Then:
+### Daily use
 
-1. Close any other tracker server using UDP 6969, start `chadfbt.exe` and power on the trackers.
-2. Assign each tracker to a body location (the app can identify a tracker when you rotate it).
-3. Start SteamVR and put the headset on. Output mode **Auto** goes live by itself.
-4. Calibrate by movement (button, or triple tap your chest), then assign the virtual trackers
-   in SteamVR and run VRChat's own full-body calibration.
+1. Close other servers using UDP 6969, open `chadfbt.exe` and power on the trackers.
+   **Overview** shows connections, battery levels and which of the six required locations are ready.
+   Saved trackers reconnect automatically.
+2. On the first setup or when replacing a tracker, open **Trackers**. Choose a location
+   and click **Identify**. Turn that tracker a quarter turn and back over one to two
+   seconds, then confirm the suggested device.
+   Other trackers can move if one stands out. Direct selection also works.
+3. In **Overview**, set **Eye height** from the floor to your eyes. Click to type, drag to
+   adjust or put on your headset and choose **Use headset**.
+4. Click **Calibrate by movement**. Stand upright and still through the countdown.
+   When prompted, bow forward, then lift each knee twice or do two slow squats.
+
+With a worn headset and valid live calibration, **Auto** routes valid poses to SteamVR.
+Assign virtual roles in **Settings → Tracking** while SteamVR is running, then run VRChat’s
+avatar calibration when needed.
+The desktop preview stays local. **Settings** holds output, audio, gestures, alternative
+calibration, manual mounting and estimator controls. **Diagnostics** contains recording,
+export, packet health and pose details.
 
 The [user guide](docs/USER-GUIDE.md) covers every control, the estimator switches, gestures,
 recording and replay, and troubleshooting.
